@@ -30,6 +30,7 @@ const elts = {
   clearCompleted: document.getElementById("clearCompletedButton"),
   tasksView: document.getElementById("tasksView"),
   summaryView: document.getElementById("summaryView"),
+  graphView: document.getElementById("graphView"),
   viewMetric: document.getElementById("viewMetric"),
   summaryOverdue: document.getElementById("summaryOverdue"),
   summaryToday: document.getElementById("summaryToday"),
@@ -38,6 +39,14 @@ const elts = {
   summaryDone: document.getElementById("summaryDone"),
   summaryDoneBand: document.getElementById("summaryDoneBand"),
   summaryDetail: document.getElementById("summaryDetail"),
+  graphCanvas: document.getElementById("graphCanvas"),
+  graphDetail: document.getElementById("graphDetail"),
+  graphStatus: document.getElementById("graphStatus"),
+  graphNewTask: document.getElementById("graphNewTaskButton"),
+  graphConnect: document.getElementById("graphConnectButton"),
+  graphFit: document.getElementById("graphFitButton"),
+  graphLayout: document.getElementById("graphLayoutButton"),
+  graphHideDone: document.getElementById("graphHideDoneInput"),
   list: document.getElementById("taskList"),
   empty: document.getElementById("emptyState"),
   noMatch: document.getElementById("noMatchState"),
@@ -50,6 +59,15 @@ const elts = {
 const formState = {
   dependencyIds: new Set(),
   dependencyQuery: "",
+};
+
+const graphState = {
+  cy: null,
+  direction: "LR",
+  hideDone: false,
+  connectMode: false,
+  connectSourceId: null,
+  selected: null,
 };
 
 const priorityRank = { high: 0, medium: 1, low: 2 };
@@ -298,13 +316,15 @@ function render() {
   setPanelVisible(elts.noMatch, hasAnyTasks && !hasVisibleTasks);
   const active = state.tasks.filter((task) => !task.completed).length;
   elts.summary.textContent = `${visible.length} shown, ${active} active`;
-  elts.viewMetric.textContent = state.view === "summary"
-    ? `${active} active, ${state.tasks.length} total`
-    : `${visible.length} shown`;
+  elts.viewMetric.textContent = state.view === "tasks"
+    ? `${visible.length} shown`
+    : `${active} active, ${state.tasks.length} total`;
   elts.tasksView.classList.toggle("hidden", state.view !== "tasks");
   elts.summaryView.classList.toggle("hidden", state.view !== "summary");
-  elts.editor.classList.toggle("hidden", state.view === "summary");
+  elts.graphView.classList.toggle("hidden", state.view !== "graph");
+  elts.editor.classList.toggle("hidden", state.view !== "tasks");
   renderSummary(visible);
+  renderGraph(visible);
   if (window.lucide) lucide.createIcons();
 }
 
@@ -435,6 +455,351 @@ function renderSummaryDetail() {
         <button type="button" class="summary-complete inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
           <i data-lucide="${task.completed ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
           <span>${task.completed ? "Reopen" : "Done"}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function edgeId(sourceId, kind, targetId) {
+  return `${sourceId}::${kind}::${targetId}`;
+}
+
+function graphElements(tasks) {
+  const visible = graphState.hideDone ? tasks.filter((task) => !task.completed) : tasks;
+  const visibleIds = new Set(visible.map((task) => task.id));
+  const nodes = visible.map((task) => ({
+    data: {
+      id: task.id,
+      label: task.title,
+      state: task.state,
+      priority: task.priority || "medium",
+      due: dueLabelForTask(task),
+      duration: durationLabel(task.duration_minutes),
+    },
+    classes: `state-${String(task.state || "IDLE").toLowerCase()} priority-${task.priority || "medium"}`,
+  }));
+  const edges = [];
+  for (const task of visible) {
+    for (const dependency of task.dependencies || []) {
+      if (!visibleIds.has(dependency.id)) continue;
+      const kind = dependency.kind || "allows";
+      edges.push({
+        data: {
+          id: edgeId(dependency.id, kind, task.id),
+          source: dependency.id,
+          target: task.id,
+          kind,
+          label: kind,
+        },
+      });
+    }
+  }
+  return [...nodes, ...edges];
+}
+
+function initGraph() {
+  if (graphState.cy || !window.cytoscape) return;
+  graphState.cy = cytoscape({
+    container: elts.graphCanvas,
+    wheelSensitivity: 0.18,
+    style: [
+      {
+        selector: "node",
+        style: {
+          "shape": "round-rectangle",
+          "width": 178,
+          "height": 64,
+          "background-color": "#ffffff",
+          "border-width": 2,
+          "border-color": "#d4d4d8",
+          "label": "data(label)",
+          "font-size": 12,
+          "font-weight": 700,
+          "color": "#18181b",
+          "text-wrap": "wrap",
+          "text-max-width": 150,
+          "text-valign": "center",
+          "text-halign": "center",
+          "padding": 10,
+        },
+      },
+      { selector: "node.state-idle", style: { "border-color": "#a1a1aa" } },
+      { selector: "node.state-awaiting", style: { "border-color": "#38bdf8", "background-color": "#f0f9ff" } },
+      { selector: "node.state-ready", style: { "border-color": "#10b981", "background-color": "#ecfdf5" } },
+      { selector: "node.state-running", style: { "border-color": "#18181b", "background-color": "#dcfce7" } },
+      { selector: "node.state-error", style: { "border-color": "#ef4444", "background-color": "#fef2f2" } },
+      { selector: "node.state-done", style: { "border-color": "#d4d4d8", "background-color": "#f4f4f5", "color": "#71717a", "opacity": 0.65 } },
+      {
+        selector: "edge",
+        style: {
+          "curve-style": "bezier",
+          "width": 2,
+          "line-color": "#94a3b8",
+          "target-arrow-color": "#94a3b8",
+          "target-arrow-shape": "triangle",
+          "label": "data(label)",
+          "font-size": 10,
+          "font-weight": 700,
+          "color": "#334155",
+          "text-background-color": "#ffffff",
+          "text-background-opacity": 0.92,
+          "text-background-padding": 3,
+          "text-rotation": "autorotate",
+        },
+      },
+      {
+        selector: ":selected",
+        style: {
+          "border-color": "#18181b",
+          "line-color": "#18181b",
+          "target-arrow-color": "#18181b",
+          "width": 4,
+        },
+      },
+    ],
+  });
+
+  graphState.cy.on("tap", "node", (event) => {
+    const node = event.target;
+    if (graphState.connectMode) {
+      handleGraphConnectTap(node.id());
+      return;
+    }
+    graphState.selected = { type: "node", id: node.id() };
+    renderGraphDetail();
+  });
+
+  graphState.cy.on("tap", "edge", (event) => {
+    const edge = event.target;
+    graphState.selected = {
+      type: "edge",
+      source: edge.data("source"),
+      target: edge.data("target"),
+      kind: edge.data("kind"),
+    };
+    renderGraphDetail();
+  });
+
+  graphState.cy.on("tap", (event) => {
+    if (event.target !== graphState.cy) return;
+    if (graphState.connectMode) {
+      clearGraphConnectMode();
+      return;
+    }
+    graphState.selected = null;
+    renderGraphDetail();
+  });
+}
+
+function renderGraph(tasks) {
+  if (state.view !== "graph") return;
+  if (!window.cytoscape) {
+    elts.graphDetail.innerHTML = `<p class="text-sm text-red-700">Graph libraries did not load.</p>`;
+    return;
+  }
+  initGraph();
+  graphState.cy.elements().remove();
+  graphState.cy.add(graphElements(tasks));
+  runGraphLayout(false);
+  restoreGraphSelection();
+  renderGraphDetail();
+  updateGraphStatus();
+}
+
+function runGraphLayout(fit = true) {
+  if (!graphState.cy) return;
+  graphState.cy.layout({
+    name: window.dagre ? "dagre" : "breadthfirst",
+    rankDir: graphState.direction,
+    nodeSep: 42,
+    rankSep: 92,
+    animate: false,
+    fit,
+    padding: 28,
+  }).run();
+}
+
+function restoreGraphSelection() {
+  if (!graphState.cy || !graphState.selected) return;
+  graphState.cy.elements().unselect();
+  if (graphState.selected.type === "node") {
+    const node = graphState.cy.getElementById(graphState.selected.id);
+    if (node.length) node.select();
+    else graphState.selected = null;
+    return;
+  }
+  const edge = graphState.cy.getElementById(edgeId(
+    graphState.selected.source,
+    graphState.selected.kind,
+    graphState.selected.target,
+  ));
+  if (edge.length) edge.select();
+  else graphState.selected = null;
+}
+
+function updateGraphStatus() {
+  if (!graphState.connectMode) {
+    elts.graphStatus.classList.add("hidden");
+    elts.graphStatus.textContent = "";
+    elts.graphConnect.classList.remove("bg-zinc-950", "text-white");
+    return;
+  }
+  elts.graphStatus.classList.remove("hidden");
+  elts.graphStatus.textContent = graphState.connectSourceId
+    ? "Select the task this one allows."
+    : "Select the source task.";
+  elts.graphConnect.classList.add("bg-zinc-950", "text-white");
+}
+
+function clearGraphConnectMode() {
+  graphState.connectMode = false;
+  graphState.connectSourceId = null;
+  updateGraphStatus();
+}
+
+async function handleGraphConnectTap(taskId) {
+  if (!graphState.connectSourceId) {
+    graphState.connectSourceId = taskId;
+    updateGraphStatus();
+    return;
+  }
+  if (graphState.connectSourceId === taskId) {
+    showError("A task cannot relate to itself.");
+    return;
+  }
+  try {
+    const data = await api("/api/relations", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: graphState.connectSourceId,
+        target_id: taskId,
+        kind: "allows",
+      }),
+    });
+    applyTaskListPayload(data);
+    graphState.selected = { type: "edge", source: graphState.connectSourceId, target: taskId, kind: "allows" };
+    clearGraphConnectMode();
+    render();
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+function applyTaskListPayload(data) {
+  if (!Array.isArray(data.tasks)) return;
+  state.tasks = data.tasks;
+  renderDependencyChecklist();
+}
+
+function outgoingRelations(taskId) {
+  const relations = [];
+  for (const task of state.tasks) {
+    for (const dependency of task.dependencies || []) {
+      if (dependency.id === taskId) {
+        relations.push({ target: task, kind: dependency.kind || "allows" });
+      }
+    }
+  }
+  return relations;
+}
+
+function renderGraphDetail() {
+  if (!graphState.selected) {
+    elts.graphDetail.innerHTML = `
+      <div class="flex min-h-32 items-center justify-center rounded-md border border-dashed border-zinc-200 bg-zinc-50 px-4 text-center text-sm text-zinc-500">
+        Select a task box or arrow to inspect it.
+      </div>
+    `;
+    return;
+  }
+
+  if (graphState.selected.type === "node") {
+    renderGraphNodeDetail();
+    return;
+  }
+
+  renderGraphEdgeDetail();
+}
+
+function renderGraphNodeDetail() {
+  const task = taskById(graphState.selected.id);
+  if (!task) {
+    graphState.selected = null;
+    renderGraphDetail();
+    return;
+  }
+  const incoming = task.dependencies || [];
+  const outgoing = outgoingRelations(task.id);
+  const incomingHtml = incoming.length
+    ? incoming.map((rel) => {
+        const related = taskById(rel.id);
+        return `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(related ? related.title : rel.id)} ${escapeHtml(rel.kind || "allows")} this</span>`;
+      }).join("")
+    : `<span class="text-sm text-zinc-500">No incoming arrows.</span>`;
+  const outgoingHtml = outgoing.length
+    ? outgoing.map((rel) => `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">allows ${escapeHtml(rel.target.title)}</span>`).join("")
+    : `<span class="text-sm text-zinc-500">No outgoing arrows.</span>`;
+  elts.graphDetail.innerHTML = `
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[task.state] || stateClass.IDLE}">${escapeHtml(task.state)}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${escapeHtml(task.priority || "medium")}</span>
+          <span class="text-sm ${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
+        </div>
+        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(task.title)}</h2>
+        <div class="mt-4 grid gap-3 md:grid-cols-2">
+          <div>
+            <h3 class="text-xs font-bold uppercase tracking-wide text-zinc-500">Blocked by</h3>
+            <div class="mt-2 flex flex-wrap gap-2">${incomingHtml}</div>
+          </div>
+          <div>
+            <h3 class="text-xs font-bold uppercase tracking-wide text-zinc-500">Allows</h3>
+            <div class="mt-2 flex flex-wrap gap-2">${outgoingHtml}</div>
+          </div>
+        </div>
+      </div>
+      <div class="flex shrink-0 gap-2">
+        <button type="button" class="graph-edit-task inline-flex h-10 items-center gap-2 rounded-lg border border-zinc-300 bg-white px-3 text-sm font-semibold text-zinc-800 hover:bg-zinc-50">
+          <i data-lucide="pencil" class="h-4 w-4"></i>
+          <span>Edit</span>
+        </button>
+        <button type="button" class="graph-complete-task inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
+          <i data-lucide="${task.completed ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
+          <span>${task.completed ? "Reopen" : "Done"}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderGraphEdgeDetail() {
+  const source = taskById(graphState.selected.source);
+  const target = taskById(graphState.selected.target);
+  if (!source || !target) {
+    graphState.selected = null;
+    renderGraphDetail();
+    return;
+  }
+  elts.graphDetail.innerHTML = `
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+      <div class="min-w-0 flex-1">
+        <h2 class="text-xl font-semibold text-zinc-950">${escapeHtml(source.title)} <span class="text-zinc-400">-></span> ${escapeHtml(target.title)}</h2>
+        <p class="mt-1 text-sm text-zinc-600">This arrow currently reads: ${escapeHtml(source.title)} ${escapeHtml(graphState.selected.kind)} ${escapeHtml(target.title)}.</p>
+        <label class="mt-4 block max-w-xs">
+          <span class="text-sm font-medium text-zinc-800">Kind</span>
+          <input id="graphEdgeKindInput" value="${escapeHtml(graphState.selected.kind)}" class="mt-1 h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
+        </label>
+      </div>
+      <div class="flex shrink-0 gap-2">
+        <button type="button" class="graph-save-edge inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
+          <i data-lucide="save" class="h-4 w-4"></i>
+          <span>Save kind</span>
+        </button>
+        <button type="button" class="graph-delete-edge inline-flex h-10 items-center gap-2 rounded-lg border border-red-300 bg-white px-3 text-sm font-semibold text-red-700 hover:bg-red-50">
+          <i data-lucide="trash-2" class="h-4 w-4"></i>
+          <span>Delete</span>
         </button>
       </div>
     </div>
@@ -688,6 +1053,51 @@ document.querySelectorAll(".view-tab").forEach((button) => {
   });
 });
 
+elts.graphNewTask.addEventListener("click", async () => {
+  const title = prompt("New task");
+  if (!title || !title.trim()) return;
+  clearError();
+  try {
+    await api("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        title: title.trim(),
+        priority: "medium",
+        due_at: null,
+        due_has_time: false,
+        duration_minutes: null,
+        dependency_ids: [],
+        notes: "",
+      }),
+    });
+    await loadTasks();
+  } catch (error) {
+    showError(error.message);
+  }
+});
+
+elts.graphConnect.addEventListener("click", () => {
+  graphState.connectMode = !graphState.connectMode;
+  graphState.connectSourceId = null;
+  updateGraphStatus();
+});
+
+elts.graphFit.addEventListener("click", () => {
+  if (!graphState.cy) return;
+  graphState.cy.fit(undefined, 28);
+});
+
+elts.graphLayout.addEventListener("click", () => {
+  graphState.direction = graphState.direction === "LR" ? "TB" : "LR";
+  elts.graphLayout.querySelector("span").textContent = `Layout ${graphState.direction}`;
+  runGraphLayout(true);
+});
+
+elts.graphHideDone.addEventListener("change", () => {
+  graphState.hideDone = elts.graphHideDone.checked;
+  render();
+});
+
 elts.search.addEventListener("input", () => {
   state.query = elts.search.value;
   render();
@@ -765,6 +1175,86 @@ elts.summaryView.addEventListener("click", async (event) => {
   if (!row) return;
   state.selectedTaskId = row.dataset.id;
   render();
+});
+
+elts.graphDetail.addEventListener("click", async (event) => {
+  if (!graphState.selected) return;
+
+  if (event.target.closest(".graph-edit-task")) {
+    if (graphState.selected.type !== "node") return;
+    const task = taskById(graphState.selected.id);
+    if (!task) return;
+    state.view = "tasks";
+    editTask(task);
+    render();
+    return;
+  }
+
+  if (event.target.closest(".graph-complete-task")) {
+    if (graphState.selected.type !== "node") return;
+    const task = taskById(graphState.selected.id);
+    if (!task) return;
+    clearError();
+    try {
+      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
+      });
+      await loadTasks();
+    } catch (error) {
+      showError(error.message);
+    }
+    return;
+  }
+
+  if (event.target.closest(".graph-save-edge")) {
+    if (graphState.selected.type !== "edge") return;
+    const input = document.getElementById("graphEdgeKindInput");
+    clearError();
+    try {
+      const data = await api("/api/relations", {
+        method: "PATCH",
+        body: JSON.stringify({
+          source_id: graphState.selected.source,
+          target_id: graphState.selected.target,
+          kind: graphState.selected.kind,
+          new_kind: input.value,
+        }),
+      });
+      const newKind = input.value.trim().toLowerCase() || "allows";
+      graphState.selected = {
+        type: "edge",
+        source: graphState.selected.source,
+        target: graphState.selected.target,
+        kind: newKind,
+      };
+      applyTaskListPayload(data);
+      render();
+    } catch (error) {
+      showError(error.message);
+    }
+    return;
+  }
+
+  if (event.target.closest(".graph-delete-edge")) {
+    if (graphState.selected.type !== "edge") return;
+    clearError();
+    try {
+      const data = await api("/api/relations", {
+        method: "DELETE",
+        body: JSON.stringify({
+          source_id: graphState.selected.source,
+          target_id: graphState.selected.target,
+          kind: graphState.selected.kind,
+        }),
+      });
+      graphState.selected = null;
+      applyTaskListPayload(data);
+      render();
+    } catch (error) {
+      showError(error.message);
+    }
+  }
 });
 
 elts.reload.addEventListener("click", loadTasks);

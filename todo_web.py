@@ -107,6 +107,85 @@ def normalize_dependency_ids(value, task_id=None):
     return dependency_ids
 
 
+def normalize_task_id(value, label="Task"):
+    task_id = str(value or "").strip()
+    if not task_id:
+        raise bottle.HTTPError(400, f"{label} is required.\n")
+    return task_id
+
+
+def normalize_relation_kind(value):
+    kind = str(value or "allows").strip().lower()
+    if not kind:
+        kind = "allows"
+    if len(kind) > 40:
+        raise bottle.HTTPError(400, "Relation kind is too long.\n")
+    return kind
+
+
+def active_task(con, task_id):
+    try:
+        task = get_task(con, task_id)
+    except ValueError:
+        raise bottle.HTTPError(404, "Task not found.\n")
+    if task.get("deleted"):
+        raise bottle.HTTPError(404, "Task not found.\n")
+    return task
+
+
+def visible_tasks(con):
+    return [task for task in list_tasks(con) if not task.get("deleted")]
+
+
+def relation_payloads(task):
+    return [
+        {"id": rel["id"], "kind": rel.get("kind") or "allows"}
+        for rel in task.get("depends_on", [])
+    ]
+
+
+def replace_incoming_relations(con, target_id, relations):
+    update_task(con, {
+        "id": target_id,
+        "depends_on:replace": relations,
+        "updated_at:replace": now_iso(),
+    })
+
+
+def allows_adjacency(tasks, skip=None):
+    skip = skip or set()
+    adjacency = {task["id"]: [] for task in tasks}
+    for task in tasks:
+        target_id = task["id"]
+        for rel in task.get("depends_on", []):
+            source_id = rel["id"]
+            kind = rel.get("kind") or "allows"
+            if kind != "allows" or (source_id, kind, target_id) in skip:
+                continue
+            adjacency.setdefault(source_id, []).append(target_id)
+    return adjacency
+
+
+def path_exists(adjacency, start_id, end_id):
+    seen = set()
+    stack = [start_id]
+    while stack:
+        task_id = stack.pop()
+        if task_id == end_id:
+            return True
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        stack.extend(adjacency.get(task_id, []))
+    return False
+
+
+def would_create_allows_cycle(con, source_id, target_id, skip=None):
+    adjacency = allows_adjacency(visible_tasks(con), skip=skip)
+    adjacency.setdefault(source_id, []).append(target_id)
+    return path_exists(adjacency, target_id, source_id)
+
+
 def row_to_task(task):
     priority = task.get("priority") if task.get("priority") in PRIORITIES else "medium"
     state = task.get("state") or "IDLE"
@@ -220,6 +299,7 @@ def create_task_route():
 def update_task_route(task_id):
     payload = require_json()
     update = {"id": task_id}
+    dependency_ids = None
 
     if "title" in payload:
         update["title:replace"] = normalize_title(payload.get("title"))
@@ -235,10 +315,6 @@ def update_task_route(task_id):
         update["duration_minutes:replace"] = normalize_duration(payload.get("duration_minutes"))
     if "dependency_ids" in payload:
         dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
-        update["depends_on:replace"] = [
-            {"id": dependency_id, "kind": "allows"}
-            for dependency_id in dependency_ids
-        ]
     if "completed" in payload:
         update["state:replace"] = "DONE" if bool(payload.get("completed")) else "IDLE"
     if "state" in payload:
@@ -250,6 +326,16 @@ def update_task_route(task_id):
     update["updated_at:replace"] = now_iso()
     with connect() as con:
         try:
+            if dependency_ids is not None:
+                current = active_task(con, task_id)
+                current_kinds = {
+                    rel["id"]: rel.get("kind") or "allows"
+                    for rel in relation_payloads(current)
+                }
+                update["depends_on:replace"] = [
+                    {"id": dependency_id, "kind": current_kinds.get(dependency_id, "allows")}
+                    for dependency_id in dependency_ids
+                ]
             update_task(con, update)
             task = get_task(con, task_id)
         except sqlite3.IntegrityError as exc:
@@ -260,6 +346,98 @@ def update_task_route(task_id):
             raise bottle.HTTPError(400, f"{exc}\n")
 
     return json_response({"task": row_to_task(task)})
+
+
+@app.post("/api/relations")
+@no_cache
+def create_relation():
+    payload = require_json()
+    source_id = normalize_task_id(payload.get("source_id"), "Source task")
+    target_id = normalize_task_id(payload.get("target_id"), "Target task")
+    kind = normalize_relation_kind(payload.get("kind"))
+    if source_id == target_id:
+        raise bottle.HTTPError(400, "A task cannot relate to itself.\n")
+
+    with connect() as con:
+        active_task(con, source_id)
+        target = active_task(con, target_id)
+        if kind == "allows" and would_create_allows_cycle(con, source_id, target_id):
+            raise bottle.HTTPError(400, "Relation would create a cycle.\n")
+
+        relations = [
+            rel for rel in relation_payloads(target)
+            if not (rel["id"] == source_id and rel.get("kind") == kind)
+        ]
+        relations.append({"id": source_id, "kind": kind})
+        try:
+            replace_incoming_relations(con, target_id, relations)
+        except sqlite3.IntegrityError as exc:
+            raise bottle.HTTPError(400, f"Invalid relation: {exc}\n")
+
+        return json_response({
+            "tasks": [row_to_task(task) for task in visible_tasks(con)]
+        }, status=201)
+
+
+@app.patch("/api/relations")
+@no_cache
+def update_relation():
+    payload = require_json()
+    source_id = normalize_task_id(payload.get("source_id"), "Source task")
+    target_id = normalize_task_id(payload.get("target_id"), "Target task")
+    kind = normalize_relation_kind(payload.get("kind"))
+    new_kind = normalize_relation_kind(payload.get("new_kind"))
+    if source_id == target_id:
+        raise bottle.HTTPError(400, "A task cannot relate to itself.\n")
+
+    with connect() as con:
+        active_task(con, source_id)
+        target = active_task(con, target_id)
+        skip = {(source_id, kind, target_id)}
+        if new_kind == "allows" and would_create_allows_cycle(con, source_id, target_id, skip=skip):
+            raise bottle.HTTPError(400, "Relation would create a cycle.\n")
+
+        found = False
+        relations = []
+        for rel in relation_payloads(target):
+            if rel["id"] == source_id and rel.get("kind") == kind:
+                found = True
+                relations.append({"id": source_id, "kind": new_kind})
+            else:
+                relations.append(rel)
+        if not found:
+            raise bottle.HTTPError(404, "Relation not found.\n")
+
+        try:
+            replace_incoming_relations(con, target_id, relations)
+        except sqlite3.IntegrityError as exc:
+            raise bottle.HTTPError(400, f"Invalid relation: {exc}\n")
+
+        return json_response({
+            "tasks": [row_to_task(task) for task in visible_tasks(con)]
+        })
+
+
+@app.delete("/api/relations")
+@no_cache
+def delete_relation():
+    payload = require_json()
+    source_id = normalize_task_id(payload.get("source_id"), "Source task")
+    target_id = normalize_task_id(payload.get("target_id"), "Target task")
+    kind = normalize_relation_kind(payload.get("kind"))
+
+    with connect() as con:
+        target = active_task(con, target_id)
+        relations = [
+            rel for rel in relation_payloads(target)
+            if not (rel["id"] == source_id and rel.get("kind") == kind)
+        ]
+        if len(relations) == len(relation_payloads(target)):
+            raise bottle.HTTPError(404, "Relation not found.\n")
+        replace_incoming_relations(con, target_id, relations)
+        return json_response({
+            "tasks": [row_to_task(task) for task in visible_tasks(con)]
+        })
 
 
 @app.delete("/api/tasks/<task_id>")
