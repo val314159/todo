@@ -52,16 +52,35 @@
             <div>
               <label for="dueInput" class="text-sm font-medium text-zinc-800">Due</label>
               <input id="dueInput" name="due_at" type="date" class="mt-1 h-11 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                <button type="button" data-date-days="0" class="date-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Today</button>
+                <button type="button" data-date-days="1" class="date-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Tomorrow</button>
+                <button type="button" data-date-days="7" class="date-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Next week</button>
+                <button type="button" data-date-clear="true" class="date-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Clear</button>
+              </div>
             </div>
 
             <div>
               <label for="dueTimeInput" class="text-sm font-medium text-zinc-800">Time</label>
               <input id="dueTimeInput" name="due_time" type="time" step="60" class="mt-1 h-11 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                <button type="button" data-time-value="09:00" class="time-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Morning</button>
+                <button type="button" data-time-value="12:00" class="time-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Noon</button>
+                <button type="button" data-time-value="17:00" class="time-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">5 PM</button>
+                <button type="button" data-time-clear="true" class="time-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">End day</button>
+              </div>
             </div>
 
             <div>
               <label for="durationInput" class="text-sm font-medium text-zinc-800">Duration</label>
               <input id="durationInput" name="duration_minutes" type="number" min="0" step="5" inputmode="numeric" class="mt-1 h-11 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200" placeholder="Minutes">
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                <button type="button" data-duration-minutes="15" class="duration-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">15m</button>
+                <button type="button" data-duration-minutes="30" class="duration-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">30m</button>
+                <button type="button" data-duration-minutes="60" class="duration-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">1h</button>
+                <button type="button" data-duration-minutes="120" class="duration-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">2h</button>
+                <button type="button" data-duration-clear="true" class="duration-preset rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50">Clear</button>
+              </div>
             </div>
           </div>
 

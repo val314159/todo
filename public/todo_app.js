@@ -102,6 +102,10 @@ function dateForInput(value) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
+  return dateToInput(date);
+}
+
+function dateToInput(date) {
   const pad = (num) => String(num).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
@@ -365,6 +369,7 @@ function resetForm() {
   renderDependencyChecklist();
   elts.submit.querySelector("span").textContent = "Add task";
   elts.cancelEdit.hidden = true;
+  elts.title.focus();
   if (window.lucide) lucide.createIcons();
 }
 
@@ -414,6 +419,32 @@ elts.form.addEventListener("submit", async (event) => {
     showError(error.message);
   } finally {
     elts.submit.disabled = false;
+  }
+});
+
+elts.form.addEventListener("click", (event) => {
+  const datePreset = event.target.closest(".date-preset");
+  if (datePreset) {
+    if (datePreset.dataset.dateClear) {
+      elts.due.value = "";
+      elts.dueTime.value = "";
+      return;
+    }
+    const date = new Date();
+    date.setDate(date.getDate() + Number.parseInt(datePreset.dataset.dateDays, 10));
+    elts.due.value = dateToInput(date);
+    return;
+  }
+
+  const timePreset = event.target.closest(".time-preset");
+  if (timePreset) {
+    elts.dueTime.value = timePreset.dataset.timeClear ? "" : timePreset.dataset.timeValue;
+    return;
+  }
+
+  const durationPreset = event.target.closest(".duration-preset");
+  if (durationPreset) {
+    elts.duration.value = durationPreset.dataset.durationClear ? "" : durationPreset.dataset.durationMinutes;
   }
 });
 
