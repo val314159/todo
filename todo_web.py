@@ -166,6 +166,7 @@ def staticfile(path):
 def list_tasks_route():
     with connect() as con:
         tasks = list_tasks(con)
+    tasks = [task for task in tasks if not task.get("deleted")]
     order = {"high": 0, "medium": 1, "low": 2}
     tasks = sorted(
         tasks,
@@ -195,6 +196,7 @@ def create_task_route():
         "notes": notes,
         "state": "IDLE",
         "deadline": due_at,
+        "deleted": False,
         "due_has_time": bool(payload.get("due_has_time")) if due_at else False,
         "duration_minutes": duration,
         "depends_on": [{"id": dependency_id, "kind": "depends_on"} for dependency_id in dependency_ids],
@@ -264,10 +266,17 @@ def update_task_route(task_id):
 @no_cache
 def delete_task(task_id):
     with connect() as con:
-        cur = con.execute("delete from tasks where id = ?", (task_id,))
-        con.commit()
-        if cur.rowcount == 0:
-            raise bottle.HTTPError(404, "Task not found.\n")
+        try:
+            update_task(con, {
+                "id": task_id,
+                "deleted:replace": True,
+                "deleted_at:replace": now_iso(),
+                "updated_at:replace": now_iso(),
+            })
+        except ValueError as exc:
+            if str(exc).startswith("task not found"):
+                raise bottle.HTTPError(404, "Task not found.\n")
+            raise bottle.HTTPError(400, f"{exc}\n")
     return json_response({"deleted": task_id})
 
 
@@ -275,10 +284,19 @@ def delete_task(task_id):
 @no_cache
 def clear_completed():
     with connect() as con:
-        rows = con.execute("select id from tasks where state = 'DONE'").fetchall()
-        deleted = [row["id"] for row in rows]
-        con.execute("delete from tasks where state = 'DONE'")
-        con.commit()
+        deleted = [
+            task["id"]
+            for task in list_tasks(con)
+            if task.get("state") == "DONE" and not task.get("deleted")
+        ]
+        stamp = now_iso()
+        for task_id in deleted:
+            update_task(con, {
+                "id": task_id,
+                "deleted:replace": True,
+                "deleted_at:replace": stamp,
+                "updated_at:replace": stamp,
+            })
     return json_response({"deleted": deleted})
 
 
