@@ -1,47 +1,33 @@
 import os
-import re
-from uuid import uuid4
+import sqlite3
 from datetime import datetime, timezone
 
 import bottle
-import psycopg2
-from psycopg2.extras import Json, RealDictCursor
+from mtd.lib.task_store import connect, create_task, get_task, list_tasks, normalize_state, update_task
 
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8080"))
-
 ROOT = os.getenv("ROOT", "./public")
-
-WORKFLOW_ID = os.environ.get("TODO_WORKFLOW_ID", "personal_todo_list")
-WORKFLOW_NAME = os.environ.get("TODO_WORKFLOW_NAME", "personal TODO list")
 PRIORITIES = ("low", "medium", "high")
-TASK_STATES = ("IDLE", "WAITING", "RUNNING", "BLOCKED", "DONE")
 
 app = bottle.Bottle()
 
 
 def no_cache(fn=None, *a1):
-    """
-    can be a used as a decorator or called directly
-    """
     def _no_cache():
         response = bottle.response
-        response.set_header('Cache-Control',
-                            'no-store, no-cache, must-revalidate, private')
-        response.set_header('Pragma', 'no-cache')
-        response.set_header('Expires', '0')
+        response.set_header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+        response.set_header("Pragma", "no-cache")
+        response.set_header("Expires", "0")
         return None
+
     _no_cache()
-    return lambda*a,**kw: _no_cache() or fn(*a,**kw)
+    return lambda *a, **kw: _no_cache() or fn(*a, **kw)
 
 
 def now_iso():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def connect():
-    return psycopg2.connect(cursor_factory=RealDictCursor)
 
 
 def require_json():
@@ -91,89 +77,56 @@ def normalize_due_at(value):
     return due_at
 
 
-def task_id_for(title):
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    slug = slug[:48].strip("-") or "task"
-    return f"{slug}-{uuid4().hex[:8]}"
+def normalize_duration(value):
+    if value in (None, ""):
+        return None
+    try:
+        duration = int(value)
+    except (TypeError, ValueError):
+        raise bottle.HTTPError(400, "Duration must be a number of minutes.\n")
+    if duration <= 0:
+        return None
+    if duration > 60 * 24 * 30:
+        raise bottle.HTTPError(400, "Duration is too long.\n")
+    return duration
 
 
-def ensure_workflow(cursor):
-    cursor.execute(
-        """
-        INSERT INTO workflows (id, display_name, meta)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (id) DO UPDATE
-        SET display_name = EXCLUDED.display_name,
-            meta = workflows.meta || EXCLUDED.meta
-        """,
-        (
-            WORKFLOW_ID,
-            WORKFLOW_NAME,
-            Json({"kind": "todo-list", "source": "todo_web.py"}),
-        ),
-    )
+def normalize_dependency_ids(value, task_id=None):
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise bottle.HTTPError(400, "Dependencies must be a list.\n")
+    dependency_ids = []
+    seen = set()
+    for raw_id in value:
+        dependency_id = str(raw_id or "").strip()
+        if not dependency_id or dependency_id == task_id or dependency_id in seen:
+            continue
+        seen.add(dependency_id)
+        dependency_ids.append(dependency_id)
+    return dependency_ids
 
 
-def row_to_task(row, dependencies=None):
-    meta = row.get("meta") or {}
-    state = row.get("task_state") or "IDLE"
-    priority = meta.get("priority") if meta.get("priority") in PRIORITIES else "medium"
+def row_to_task(task):
+    priority = task.get("priority") if task.get("priority") in PRIORITIES else "medium"
+    state = task.get("state") or "IDLE"
     return {
-        "id": row["id"],
-        "title": row.get("display_name") or row["id"],
+        "id": task["id"],
+        "title": task.get("title") or task["id"],
         "state": state,
         "completed": state == "DONE",
         "priority": priority,
-        "due_at": meta.get("due_at"),
-        "notes": meta.get("notes") or "",
-        "created_at": meta.get("created_at"),
-        "updated_at": meta.get("updated_at"),
-        "dependencies": dependencies or [],
+        "due_at": task.get("deadline"),
+        "due_has_time": bool(task.get("due_has_time")),
+        "duration_minutes": task.get("duration_minutes"),
+        "notes": task.get("notes") or "",
+        "created_at": task.get("created_at"),
+        "updated_at": task.get("updated_at"),
+        "dependencies": [
+            {"id": rel["id"], "title": rel["id"], "state": "UNKNOWN", "kind": rel.get("kind", "depends_on")}
+            for rel in task.get("depends_on", [])
+        ],
     }
-
-
-def fetch_dependencies(cursor):
-    cursor.execute(
-        """
-        SELECT
-            r.source_id AS task_id,
-            r.target_id AS dependency_id,
-            r.kind,
-            t.display_name AS dependency_title,
-            t.task_state::text AS dependency_state
-        FROM relations r
-        LEFT JOIN tasks t
-          ON t.workflow_id = r.workflow_id
-         AND t.id = r.target_id
-        WHERE r.workflow_id = %s
-        ORDER BY r.source_id, r.kind, r.target_id
-        """,
-        (WORKFLOW_ID,),
-    )
-    dependencies = {}
-    for row in cursor.fetchall():
-        dependencies.setdefault(row["task_id"], []).append({
-            "id": row["dependency_id"],
-            "title": row.get("dependency_title") or row["dependency_id"],
-            "state": row.get("dependency_state") or "UNKNOWN",
-            "kind": row.get("kind") or "depends_on",
-        })
-    return dependencies
-
-
-def fetch_task(cursor, task_id):
-    cursor.execute(
-        """
-        SELECT id, display_name, task_state::text AS task_state, meta
-        FROM tasks
-        WHERE workflow_id = %s AND id = %s
-        """,
-        (WORKFLOW_ID, task_id),
-    )
-    row = cursor.fetchone()
-    if row is None:
-        raise bottle.HTTPError(404, "Task not found.\n")
-    return row
 
 
 @app.error(400)
@@ -184,18 +137,18 @@ def error_json(error):
     bottle.response.content_type = "application/json"
     body = error.body
     if isinstance(body, dict):
-        return body + '\n'
-    return str(body or error.status) + '\n'
+        return body + "\n"
+    return str(body or error.status) + "\n"
 
 
 @app.get("<path:path><leaf>.<ext:re:html>")
 @app.get("<path:path><leaf>.<ext:re:js>")
 @no_cache
-def htmlfile(path='', leaf='index', ext=None):
+def htmlfile(path="", leaf="index", ext=None):
     try:
         with open(f"{ROOT}/{path}/{leaf}.{ext}") as f:
-            for line in f.readlines(): 
-                yield line.replace("BUST_CACHE", f"q={uuid4()}")
+            for line in f.readlines():
+                yield line.replace("BUST_CACHE", f"q={now_iso()}")
     except FileNotFoundError:
         raise bottle.HTTPError(404, "File does not exist.\n")
 
@@ -204,188 +157,133 @@ def htmlfile(path='', leaf='index', ext=None):
 @no_cache
 def staticfile(path):
     if path.endswith("/"):
-        return bottle.redirect(
-            f"{path}index.html?q={uuid4()}")
+        return bottle.redirect(f"{path}index.html?q={now_iso()}")
     return bottle.static_file(path, root=ROOT)
 
 
 @app.get("/api/tasks")
 @no_cache
-def list_tasks():
-    no_cache()
-    try:
-        with connect() as conn:
-            with conn.cursor() as cursor:
-                ensure_workflow(cursor)
-                cursor.execute(
-                    """
-                    SELECT id, display_name, task_state::text AS task_state, meta
-                    FROM tasks
-                    WHERE workflow_id = %s
-                    ORDER BY
-                        task_state = 'DONE',
-                        NULLIF(meta->>'due_at', '') ASC NULLS LAST,
-                        CASE meta->>'priority'
-                            WHEN 'high' THEN 0
-                            WHEN 'medium' THEN 1
-                            WHEN 'low' THEN 2
-                            ELSE 3
-                        END,
-                        display_name
-                    """,
-                    (WORKFLOW_ID,),
-                )
-                rows = cursor.fetchall()
-                dependencies = fetch_dependencies(cursor)
-                return json_response({
-                    "tasks": [
-                        row_to_task(row, dependencies.get(row["id"]))
-                        for row in rows
-                    ]
-                })
-    except psycopg2.Error as exc:
-        raise bottle.HTTPError(500, f"Database error: {exc.pgerror or exc}\n")
+def list_tasks_route():
+    with connect() as con:
+        tasks = list_tasks(con)
+    order = {"high": 0, "medium": 1, "low": 2}
+    tasks = sorted(
+        tasks,
+        key=lambda t: (
+            t.get("state") == "DONE",
+            t.get("deadline") or "9999",
+            order.get(t.get("priority"), 3),
+            t.get("title") or t["id"],
+        ),
+    )
+    return json_response({"tasks": [row_to_task(task) for task in tasks]})
 
 
 @app.post("/api/tasks")
 @no_cache
-def create_task():
+def create_task_route():
     payload = require_json()
     title = normalize_title(payload.get("title"))
     priority = normalize_priority(payload.get("priority"))
     notes = normalize_notes(payload.get("notes"))
     due_at = normalize_due_at(payload.get("due_at"))
-    stamp = now_iso()
-    meta = {
-        "priority": priority,
-        "notes": notes,
-        "created_at": stamp,
-        "updated_at": stamp,
-        "source": "todo_web.py",
-    }
-    if due_at:
-        meta["due_at"] = due_at
+    duration = normalize_duration(payload.get("duration_minutes"))
+    dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"))
 
-    try:
-        with connect() as conn:
-            with conn.cursor() as cursor:
-                ensure_workflow(cursor)
-                cursor.execute(
-                    """
-                    INSERT INTO tasks (
-                        workflow_id,
-                        id,
-                        display_name,
-                        python_class,
-                        task_state,
-                        meta
-                    )
-                    VALUES (%s, %s, %s, 'ManualTask', 'IDLE', %s)
-                    RETURNING id, display_name, task_state::text AS task_state, meta
-                    """,
-                    (WORKFLOW_ID, task_id_for(title), title, Json(meta)),
-                )
-                return json_response({"task": row_to_task(cursor.fetchone())}, status=201)
-    except psycopg2.Error as exc:
-        raise bottle.HTTPError(500, f"Database error: {exc.pgerror or exc}\n")
+    task_payload = {
+        "title": title,
+        "notes": notes,
+        "state": "IDLE",
+        "deadline": due_at,
+        "due_has_time": bool(payload.get("due_has_time")) if due_at else False,
+        "duration_minutes": duration,
+        "depends_on": [{"id": dependency_id, "kind": "depends_on"} for dependency_id in dependency_ids],
+        "priority": priority,
+        "source": "todo_web.py",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "python_class": "ManualTask",
+    }
+    with connect() as con:
+        try:
+            task_id = create_task(con, task_payload)
+            task = get_task(con, task_id)
+        except sqlite3.IntegrityError as exc:
+            raise bottle.HTTPError(400, f"Invalid dependency: {exc}\n")
+    return json_response({"task": row_to_task(task)}, status=201)
 
 
 @app.patch("/api/tasks/<task_id>")
 @no_cache
-def update_task(task_id):
+def update_task_route(task_id):
     payload = require_json()
-    try:
-        with connect() as conn:
-            with conn.cursor() as cursor:
-                ensure_workflow(cursor)
-                row = fetch_task(cursor, task_id)
-                meta = dict(row.get("meta") or {})
-                title = row.get("display_name") or row["id"]
-                state = row.get("task_state") or "IDLE"
+    update = {"id": task_id}
 
-                if "title" in payload:
-                    title = normalize_title(payload.get("title"))
-                if "priority" in payload:
-                    meta["priority"] = normalize_priority(payload.get("priority"))
-                if "notes" in payload:
-                    meta["notes"] = normalize_notes(payload.get("notes"))
-                if "due_at" in payload:
-                    due_at = normalize_due_at(payload.get("due_at"))
-                    if due_at:
-                        meta["due_at"] = due_at
-                    else:
-                        meta.pop("due_at", None)
-                if "completed" in payload:
-                    state = "DONE" if bool(payload.get("completed")) else "IDLE"
-                if "state" in payload:
-                    requested_state = str(payload.get("state") or "").upper()
-                    if requested_state not in TASK_STATES:
-                        raise bottle.HTTPError(400, "Invalid task state.\n")
-                    state = requested_state
+    if "title" in payload:
+        update["title:replace"] = normalize_title(payload.get("title"))
+    if "priority" in payload:
+        update["priority:replace"] = normalize_priority(payload.get("priority"))
+    if "notes" in payload:
+        update["notes:replace"] = normalize_notes(payload.get("notes"))
+    if "due_at" in payload:
+        due_at = normalize_due_at(payload.get("due_at"))
+        update["deadline:replace"] = due_at
+        update["due_has_time:replace"] = bool(payload.get("due_has_time")) if due_at else False
+    if "duration_minutes" in payload:
+        update["duration_minutes:replace"] = normalize_duration(payload.get("duration_minutes"))
+    if "dependency_ids" in payload:
+        dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
+        update["depends_on:replace"] = [
+            {"id": dependency_id, "kind": "depends_on"}
+            for dependency_id in dependency_ids
+        ]
+    if "completed" in payload:
+        update["state:replace"] = "DONE" if bool(payload.get("completed")) else "IDLE"
+    if "state" in payload:
+        try:
+            update["state:replace"] = normalize_state(payload.get("state"))
+        except ValueError as exc:
+            raise bottle.HTTPError(400, f"{exc}\n")
 
-                meta["updated_at"] = now_iso()
-                cursor.execute(
-                    """
-                    UPDATE tasks
-                    SET display_name = %s,
-                        task_state = %s::task_state,
-                        meta = %s
-                    WHERE workflow_id = %s AND id = %s
-                    RETURNING id, display_name, task_state::text AS task_state, meta
-                    """,
-                    (title, state, Json(meta), WORKFLOW_ID, task_id),
-                )
-                return json_response({"task": row_to_task(cursor.fetchone())})
-    except psycopg2.Error as exc:
-        raise bottle.HTTPError(500, f"Database error: {exc.pgerror or exc}\n")
+    update["updated_at:replace"] = now_iso()
+    with connect() as con:
+        try:
+            update_task(con, update)
+            task = get_task(con, task_id)
+        except sqlite3.IntegrityError as exc:
+            raise bottle.HTTPError(400, f"Invalid dependency: {exc}\n")
+        except ValueError as exc:
+            if str(exc).startswith("task not found"):
+                raise bottle.HTTPError(404, "Task not found.\n")
+            raise bottle.HTTPError(400, f"{exc}\n")
+
+    return json_response({"task": row_to_task(task)})
 
 
 @app.delete("/api/tasks/<task_id>")
 @no_cache
 def delete_task(task_id):
-    try:
-        with connect() as conn:
-            with conn.cursor() as cursor:
-                ensure_workflow(cursor)
-                cursor.execute(
-                    """
-                    DELETE FROM tasks
-                    WHERE workflow_id = %s AND id = %s
-                    RETURNING id
-                    """,
-                    (WORKFLOW_ID, task_id),
-                )
-                if cursor.fetchone() is None:
-                    raise bottle.HTTPError(404, "Task not found.\n")
-                return json_response({"deleted": task_id})
-    except psycopg2.Error as exc:
-        raise bottle.HTTPError(500, f"Database error: {exc.pgerror or exc}\n")
+    with connect() as con:
+        cur = con.execute("delete from tasks where id = ?", (task_id,))
+        con.commit()
+        if cur.rowcount == 0:
+            raise bottle.HTTPError(404, "Task not found.\n")
+    return json_response({"deleted": task_id})
 
 
 @app.post("/api/tasks/clear-completed")
 @no_cache
 def clear_completed():
-    try:
-        with connect() as conn:
-            with conn.cursor() as cursor:
-                ensure_workflow(cursor)
-                cursor.execute(
-                    """
-                    DELETE FROM tasks
-                    WHERE workflow_id = %s AND task_state = 'DONE'
-                    RETURNING id
-                    """,
-                    (WORKFLOW_ID,),
-                )
-                deleted = [row["id"] for row in cursor.fetchall()]
-                return json_response({"deleted": deleted})
-    except psycopg2.Error as exc:
-        raise bottle.HTTPError(500, f"Database error: {exc.pgerror or exc}\n")
+    with connect() as con:
+        rows = con.execute("select id from tasks where state = 'DONE'").fetchall()
+        deleted = [row["id"] for row in rows]
+        con.execute("delete from tasks where state = 'DONE'")
+        con.commit()
+    return json_response({"deleted": deleted})
 
 
 def main():
-    bottle.run(app=app, host=HOST, port=PORT,
-               debug=True, reloader=False)
+    bottle.run(app=app, host=HOST, port=PORT, debug=True, reloader=False)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ const elts = {
   title: document.getElementById("titleInput"),
   priority: document.getElementById("priorityInput"),
   due: document.getElementById("dueInput"),
+  dueTime: document.getElementById("dueTimeInput"),
+  duration: document.getElementById("durationInput"),
+  dependencySearch: document.getElementById("dependencySearchInput"),
+  dependencyList: document.getElementById("dependencyList"),
   notes: document.getElementById("notesInput"),
   submit: document.getElementById("submitButton"),
   cancelEdit: document.getElementById("cancelEditButton"),
@@ -23,10 +27,16 @@ const elts = {
   clearCompleted: document.getElementById("clearCompletedButton"),
   list: document.getElementById("taskList"),
   empty: document.getElementById("emptyState"),
+  noMatch: document.getElementById("noMatchState"),
   summary: document.getElementById("summaryLine"),
   allCount: document.getElementById("allCount"),
   activeCount: document.getElementById("activeCount"),
   doneCount: document.getElementById("doneCount"),
+};
+
+const formState = {
+  dependencyIds: new Set(),
+  dependencyQuery: "",
 };
 
 const priorityRank = { high: 0, medium: 1, low: 2 };
@@ -35,12 +45,13 @@ const priorityClass = {
   medium: "border-amber-200 bg-amber-50 text-amber-800",
   low: "border-emerald-200 bg-emerald-50 text-emerald-700",
 };
-const stateCycle = ["IDLE", "WAITING", "RUNNING", "BLOCKED"];
+const stateCycle = ["IDLE", "AWAITING", "RUNNING", "READY", "ERROR"];
 const stateClass = {
   IDLE: "border-zinc-200 bg-white text-zinc-500",
-  WAITING: "border-sky-200 bg-sky-50 text-sky-700",
+  AWAITING: "border-sky-200 bg-sky-50 text-sky-700",
   RUNNING: "border-emerald-200 bg-emerald-50 text-emerald-700",
-  BLOCKED: "border-red-200 bg-red-50 text-red-700",
+  READY: "border-teal-200 bg-teal-50 text-teal-700",
+  ERROR: "border-red-200 bg-red-50 text-red-700",
   DONE: "border-zinc-300 bg-zinc-100 text-zinc-500",
 };
 
@@ -71,6 +82,7 @@ async function loadTasks() {
   try {
     const data = await api("/api/tasks");
     state.tasks = data.tasks || [];
+    renderDependencyChecklist();
     render();
   } catch (error) {
     showError(error.message);
@@ -89,15 +101,34 @@ function escapeHtml(value) {
 function dateForInput(value) {
   if (!value) return "";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value).slice(0, 16);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
   const pad = (num) => String(num).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function timeForInput(value, hasTime) {
+  if (!value || !hasTime) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (num) => String(num).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function dueLabel(value) {
   if (!value) return "No due date";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function dueLabelForTask(task) {
+  if (!task.due_at) return "No due date";
+  const date = new Date(task.due_at);
+  if (Number.isNaN(date.getTime())) return task.due_at;
+  if (!task.due_has_time) return dueLabel(task.due_at);
   return date.toLocaleString([], {
     month: "short",
     day: "numeric",
@@ -113,16 +144,26 @@ function dueClass(task) {
   return time < Date.now() ? "text-red-700" : "text-zinc-500";
 }
 
+function durationLabel(minutes) {
+  const total = Number(minutes);
+  if (!Number.isFinite(total) || total <= 0) return "";
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  if (!hours) return `${mins}m`;
+  if (!mins) return `${hours}h`;
+  return `${hours}h ${mins}m`;
+}
+
 function titleClass(task) {
   if (task.state === "DONE") return "font-normal text-zinc-500 line-through";
-  if (task.state === "RUNNING" || task.state === "BLOCKED") return "font-bold text-zinc-950";
-  if (task.state === "WAITING") return "font-normal text-zinc-700";
+  if (task.state === "RUNNING" || task.state === "ERROR") return "font-bold text-zinc-950";
+  if (task.state === "AWAITING" || task.state === "READY") return "font-normal text-zinc-700";
   return "font-normal text-zinc-950";
 }
 
 function nextState(value) {
   const index = stateCycle.indexOf(value);
-  if (index === -1) return "RUNNING";
+  if (index === -1) return "IDLE";
   return stateCycle[(index + 1) % stateCycle.length];
 }
 
@@ -135,7 +176,7 @@ function matchesTask(task) {
   const dependencies = (task.dependencies || [])
     .map((dependency) => `${dependency.title} ${dependency.state}`)
     .join(" ");
-  return `${task.title} ${task.notes || ""} ${dependencies}`.toLowerCase().includes(query);
+  return `${task.title} ${task.notes || ""} ${durationLabel(task.duration_minutes)} ${dependencies}`.toLowerCase().includes(query);
 }
 
 function sortTasks(tasks) {
@@ -176,12 +217,17 @@ function renderTabs() {
 function taskRow(task) {
   const checked = task.completed ? "checked" : "";
   const priority = escapeHtml(task.priority || "medium");
+  const duration = durationLabel(task.duration_minutes);
+  const durationChip = duration ? `<span class="text-zinc-500">${escapeHtml(duration)}</span>` : "";
   const notes = task.notes ? `<p class="mt-2 whitespace-pre-wrap break-words text-sm text-zinc-600">${escapeHtml(task.notes)}</p>` : "";
   const dependencies = task.dependencies || [];
   const dependencyLine = dependencies.length ? `
     <p class="mt-2 text-xs text-zinc-500">
       depends on ${dependencies.map((dependency) => {
-        const label = `${dependency.title} (${dependency.state})`;
+        const related = taskById(dependency.id);
+        const label = related
+          ? `${related.title} (${related.state})`
+          : `${dependency.title || dependency.id} (${dependency.state || "UNKNOWN"})`;
         return `<span class="mr-2 whitespace-nowrap">${escapeHtml(label)}</span>`;
       }).join("")}
     </p>
@@ -199,7 +245,8 @@ function taskRow(task) {
                   ${escapeHtml(task.state)}
                 </button>
                 <span class="inline-flex h-6 items-center rounded-md border px-2 font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${priority}</span>
-                <span class="${dueClass(task)}">${escapeHtml(dueLabel(task.due_at))}</span>
+                <span class="${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
+                ${durationChip}
               </div>
               ${notes}
               ${dependencyLine}
@@ -224,17 +271,86 @@ function render() {
   renderTabs();
   const visible = sortTasks(state.tasks.filter(matchesTask));
   elts.list.innerHTML = visible.map(taskRow).join("");
-  elts.empty.hidden = visible.length > 0;
+  const hasAnyTasks = state.tasks.length > 0;
+  const hasVisibleTasks = visible.length > 0;
+  setPanelVisible(elts.empty, !hasAnyTasks);
+  setPanelVisible(elts.noMatch, hasAnyTasks && !hasVisibleTasks);
   const active = state.tasks.filter((task) => !task.completed).length;
   elts.summary.textContent = `${visible.length} shown, ${active} active`;
   if (window.lucide) lucide.createIcons();
 }
 
+function taskById(id) {
+  return state.tasks.find((task) => task.id === id);
+}
+
+function selectedDependencyIds() {
+  return [...formState.dependencyIds];
+}
+
+function setSelectedDependencyIds(selectedIds = []) {
+  formState.dependencyIds = new Set(selectedIds);
+}
+
+function renderDependencyChecklist() {
+  const editingId = elts.editingId.value;
+  const query = formState.dependencyQuery.trim().toLowerCase();
+  const candidates = state.tasks
+    .filter((task) => task.id !== editingId)
+    .filter((task) => {
+      if (!query) return true;
+      return `${task.title} ${task.state} ${dueLabelForTask(task)}`.toLowerCase().includes(query);
+    });
+
+  if (!state.tasks.some((task) => task.id !== editingId)) {
+    elts.dependencyList.innerHTML = `<p class="px-3 py-2 text-sm text-zinc-500">No other tasks yet.</p>`;
+    return;
+  }
+
+  if (!candidates.length) {
+    elts.dependencyList.innerHTML = `<p class="px-3 py-2 text-sm text-zinc-500">No matching tasks.</p>`;
+    return;
+  }
+
+  elts.dependencyList.innerHTML = candidates
+    .map((task) => {
+      const checked = formState.dependencyIds.has(task.id) ? "checked" : "";
+      const due = task.due_at ? `<span class="text-zinc-500">${escapeHtml(dueLabelForTask(task))}</span>` : "";
+      return `
+        <label class="flex cursor-pointer items-start gap-2 border-b border-zinc-100 px-3 py-2 last:border-b-0 hover:bg-zinc-50">
+          <input type="checkbox" class="dependency-toggle mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-950 focus:ring-zinc-900" value="${escapeHtml(task.id)}" ${checked}>
+          <span class="min-w-0 flex-1">
+            <span class="block truncate text-sm text-zinc-900">${escapeHtml(task.title)}</span>
+            <span class="mt-0.5 flex flex-wrap gap-2 text-xs text-zinc-500">
+              <span>${escapeHtml(task.state)}</span>
+              ${due}
+            </span>
+          </span>
+        </label>
+      `;
+    })
+    .join("");
+}
+
+function setPanelVisible(panel, visible) {
+  panel.classList.toggle("hidden", !visible);
+  panel.classList.toggle("flex", visible);
+}
+
 function formPayload() {
+  const hasDueTime = Boolean(elts.due.value && elts.dueTime.value);
+  const dueTime = hasDueTime ? `${elts.dueTime.value}:00` : "23:59:59";
+  const dueAt = elts.due.value
+    ? new Date(`${elts.due.value}T${dueTime}`).toISOString()
+    : null;
+  const duration = elts.duration.value === "" ? null : Number.parseInt(elts.duration.value, 10);
   return {
     title: elts.title.value.trim(),
     priority: elts.priority.value,
-    due_at: elts.due.value ? new Date(elts.due.value).toISOString() : null,
+    due_at: dueAt,
+    due_has_time: hasDueTime,
+    duration_minutes: Number.isFinite(duration) && duration > 0 ? duration : null,
+    dependency_ids: selectedDependencyIds(),
     notes: elts.notes.value.trim(),
   };
 }
@@ -243,6 +359,10 @@ function resetForm() {
   elts.form.reset();
   elts.priority.value = "medium";
   elts.editingId.value = "";
+  formState.dependencyQuery = "";
+  elts.dependencySearch.value = "";
+  setSelectedDependencyIds();
+  renderDependencyChecklist();
   elts.submit.querySelector("span").textContent = "Add task";
   elts.cancelEdit.hidden = true;
   if (window.lucide) lucide.createIcons();
@@ -253,6 +373,12 @@ function editTask(task) {
   elts.title.value = task.title;
   elts.priority.value = task.priority || "medium";
   elts.due.value = dateForInput(task.due_at);
+  elts.dueTime.value = timeForInput(task.due_at, task.due_has_time);
+  elts.duration.value = task.duration_minutes || "";
+  formState.dependencyQuery = "";
+  elts.dependencySearch.value = "";
+  setSelectedDependencyIds((task.dependencies || []).map((dependency) => dependency.id));
+  renderDependencyChecklist();
   elts.notes.value = task.notes || "";
   elts.submit.querySelector("span").textContent = "Save task";
   elts.cancelEdit.hidden = false;
@@ -288,6 +414,20 @@ elts.form.addEventListener("submit", async (event) => {
     showError(error.message);
   } finally {
     elts.submit.disabled = false;
+  }
+});
+
+elts.dependencySearch.addEventListener("input", () => {
+  formState.dependencyQuery = elts.dependencySearch.value;
+  renderDependencyChecklist();
+});
+
+elts.dependencyList.addEventListener("change", (event) => {
+  if (!event.target.classList.contains("dependency-toggle")) return;
+  if (event.target.checked) {
+    formState.dependencyIds.add(event.target.value);
+  } else {
+    formState.dependencyIds.delete(event.target.value);
   }
 });
 
