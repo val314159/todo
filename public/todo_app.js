@@ -40,6 +40,7 @@ const elts = {
   summaryDoneBand: document.getElementById("summaryDoneBand"),
   summaryDetail: document.getElementById("summaryDetail"),
   graphCanvas: document.getElementById("graphCanvas"),
+  graphEdgeOverlay: document.getElementById("graphEdgeOverlayInput"),
   graphDetail: document.getElementById("graphDetail"),
   graphStatus: document.getElementById("graphStatus"),
   graphNewTask: document.getElementById("graphNewTaskButton"),
@@ -549,9 +550,17 @@ function initGraph() {
         },
       },
       {
-        selector: ":selected",
+        selector: "node:selected",
         style: {
           "border-color": "#18181b",
+          "border-width": 4,
+          "overlay-opacity": 0.08,
+          "overlay-color": "#18181b",
+        },
+      },
+      {
+        selector: "edge:selected",
+        style: {
           "line-color": "#18181b",
           "target-arrow-color": "#18181b",
           "width": 4,
@@ -567,6 +576,7 @@ function initGraph() {
       return;
     }
     graphState.selected = { type: "node", id: node.id() };
+    updateGraphEdgeOverlay();
     renderGraphDetail();
   });
 
@@ -578,6 +588,7 @@ function initGraph() {
       target: edge.data("target"),
       kind: edge.data("kind"),
     };
+    updateGraphEdgeOverlay();
     renderGraphDetail();
   });
 
@@ -588,8 +599,11 @@ function initGraph() {
       return;
     }
     graphState.selected = null;
+    updateGraphEdgeOverlay();
     renderGraphDetail();
   });
+
+  graphState.cy.on("pan zoom position render", updateGraphEdgeOverlay);
 }
 
 function renderGraph(tasks) {
@@ -605,6 +619,7 @@ function renderGraph(tasks) {
   restoreGraphSelection();
   renderGraphDetail();
   updateGraphStatus();
+  updateGraphEdgeOverlay();
 }
 
 function runGraphLayout(fit = true) {
@@ -636,6 +651,39 @@ function restoreGraphSelection() {
   ));
   if (edge.length) edge.select();
   else graphState.selected = null;
+  updateGraphEdgeOverlay();
+}
+
+function selectedGraphEdge() {
+  if (!graphState.cy || !graphState.selected || graphState.selected.type !== "edge") return null;
+  const edge = graphState.cy.getElementById(edgeId(
+    graphState.selected.source,
+    graphState.selected.kind,
+    graphState.selected.target,
+  ));
+  return edge.length ? edge : null;
+}
+
+function updateGraphEdgeOverlay() {
+  if (!elts.graphEdgeOverlay) return;
+  const edge = selectedGraphEdge();
+  if (!edge || state.view !== "graph") {
+    elts.graphEdgeOverlay.classList.add("hidden");
+    return;
+  }
+
+  const source = edge.source().renderedPosition();
+  const target = edge.target().renderedPosition();
+  const midX = (source.x + target.x) / 2;
+  const midY = (source.y + target.y) / 2;
+  let angle = Math.atan2(target.y - source.y, target.x - source.x) * 180 / Math.PI;
+  if (angle > 90 || angle < -90) angle += 180;
+
+  elts.graphEdgeOverlay.value = graphState.selected.kind;
+  elts.graphEdgeOverlay.classList.remove("hidden");
+  elts.graphEdgeOverlay.style.left = `${midX}px`;
+  elts.graphEdgeOverlay.style.top = `${midY}px`;
+  elts.graphEdgeOverlay.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
 }
 
 function updateGraphStatus() {
@@ -783,20 +831,18 @@ function renderGraphEdgeDetail() {
     return;
   }
   elts.graphDetail.innerHTML = `
-    <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+    <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
       <div class="min-w-0 flex-1">
-        <h2 class="text-xl font-semibold text-zinc-950">${escapeHtml(source.title)} <span class="text-zinc-400">-></span> ${escapeHtml(target.title)}</h2>
-        <p class="mt-1 text-sm text-zinc-600">This arrow currently reads: ${escapeHtml(source.title)} ${escapeHtml(graphState.selected.kind)} ${escapeHtml(target.title)}.</p>
-        <label class="mt-4 block max-w-xs">
-          <span class="text-sm font-medium text-zinc-800">Kind</span>
-          <input id="graphEdgeKindInput" value="${escapeHtml(graphState.selected.kind)}" class="mt-1 h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
-        </label>
+        <div class="flex flex-wrap items-center gap-2 text-lg font-semibold text-zinc-950">
+          <span class="truncate">${escapeHtml(source.title)}</span>
+          <span class="text-zinc-400">-></span>
+          <input id="graphEdgeKindInput" value="${escapeHtml(graphState.selected.kind)}" class="h-9 w-36 rounded-md border border-zinc-300 bg-zinc-50 px-2 text-center text-sm font-bold text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
+          <span class="text-zinc-400">-></span>
+          <span class="truncate">${escapeHtml(target.title)}</span>
+        </div>
+        <p class="mt-1 text-xs text-zinc-500">Press Enter to save the arrow kind.</p>
       </div>
       <div class="flex shrink-0 gap-2">
-        <button type="button" class="graph-save-edge inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
-          <i data-lucide="save" class="h-4 w-4"></i>
-          <span>Save kind</span>
-        </button>
         <button type="button" class="graph-delete-edge inline-flex h-10 items-center gap-2 rounded-lg border border-red-300 bg-white px-3 text-sm font-semibold text-red-700 hover:bg-red-50">
           <i data-lucide="trash-2" class="h-4 w-4"></i>
           <span>Delete</span>
@@ -804,6 +850,36 @@ function renderGraphEdgeDetail() {
       </div>
     </div>
   `;
+}
+
+async function saveSelectedGraphEdgeKind(input = null) {
+  if (!graphState.selected || graphState.selected.type !== "edge") return;
+  const kindInput = input || document.getElementById("graphEdgeKindInput") || elts.graphEdgeOverlay;
+  if (!kindInput) return;
+  clearError();
+  try {
+    const data = await api("/api/relations", {
+      method: "PATCH",
+      body: JSON.stringify({
+        source_id: graphState.selected.source,
+        target_id: graphState.selected.target,
+        kind: graphState.selected.kind,
+        new_kind: kindInput.value,
+      }),
+    });
+    const newKind = kindInput.value.trim().toLowerCase() || "allows";
+    graphState.selected = {
+      type: "edge",
+      source: graphState.selected.source,
+      target: graphState.selected.target,
+      kind: newKind,
+    };
+    elts.graphEdgeOverlay.value = newKind;
+    applyTaskListPayload(data);
+    render();
+  } catch (error) {
+    showError(error.message);
+  }
 }
 
 function taskById(id) {
@@ -1207,35 +1283,6 @@ elts.graphDetail.addEventListener("click", async (event) => {
     return;
   }
 
-  if (event.target.closest(".graph-save-edge")) {
-    if (graphState.selected.type !== "edge") return;
-    const input = document.getElementById("graphEdgeKindInput");
-    clearError();
-    try {
-      const data = await api("/api/relations", {
-        method: "PATCH",
-        body: JSON.stringify({
-          source_id: graphState.selected.source,
-          target_id: graphState.selected.target,
-          kind: graphState.selected.kind,
-          new_kind: input.value,
-        }),
-      });
-      const newKind = input.value.trim().toLowerCase() || "allows";
-      graphState.selected = {
-        type: "edge",
-        source: graphState.selected.source,
-        target: graphState.selected.target,
-        kind: newKind,
-      };
-      applyTaskListPayload(data);
-      render();
-    } catch (error) {
-      showError(error.message);
-    }
-    return;
-  }
-
   if (event.target.closest(".graph-delete-edge")) {
     if (graphState.selected.type !== "edge") return;
     clearError();
@@ -1255,6 +1302,39 @@ elts.graphDetail.addEventListener("click", async (event) => {
       showError(error.message);
     }
   }
+});
+
+elts.graphDetail.addEventListener("keydown", async (event) => {
+  if (event.target.id !== "graphEdgeKindInput" || event.key !== "Enter") return;
+  event.preventDefault();
+  await saveSelectedGraphEdgeKind(event.target);
+});
+
+elts.graphDetail.addEventListener("input", (event) => {
+  if (event.target.id !== "graphEdgeKindInput") return;
+  elts.graphEdgeOverlay.value = event.target.value;
+});
+
+elts.graphEdgeOverlay.addEventListener("keydown", async (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    await saveSelectedGraphEdgeKind(event.target);
+    return;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    updateGraphEdgeOverlay();
+    elts.graphCanvas.focus();
+  }
+});
+
+elts.graphEdgeOverlay.addEventListener("blur", () => {
+  updateGraphEdgeOverlay();
+});
+
+elts.graphEdgeOverlay.addEventListener("input", (event) => {
+  const detailInput = document.getElementById("graphEdgeKindInput");
+  if (detailInput) detailInput.value = event.target.value;
 });
 
 elts.reload.addEventListener("click", loadTasks);
