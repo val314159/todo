@@ -123,7 +123,7 @@ def row_to_task(task):
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
         "dependencies": [
-            {"id": rel["id"], "title": rel["id"], "state": "UNKNOWN", "kind": rel.get("kind", "depends_on")}
+            {"id": rel["id"], "title": rel["id"], "state": "UNKNOWN", "kind": rel.get("kind", "allows")}
             for rel in task.get("depends_on", [])
         ],
     }
@@ -199,7 +199,7 @@ def create_task_route():
         "deleted": False,
         "due_has_time": bool(payload.get("due_has_time")) if due_at else False,
         "duration_minutes": duration,
-        "depends_on": [{"id": dependency_id, "kind": "depends_on"} for dependency_id in dependency_ids],
+        "depends_on": [{"id": dependency_id, "kind": "allows"} for dependency_id in dependency_ids],
         "priority": priority,
         "source": "todo_web.py",
         "created_at": now_iso(),
@@ -236,7 +236,7 @@ def update_task_route(task_id):
     if "dependency_ids" in payload:
         dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
         update["depends_on:replace"] = [
-            {"id": dependency_id, "kind": "depends_on"}
+            {"id": dependency_id, "kind": "allows"}
             for dependency_id in dependency_ids
         ]
     if "completed" in payload:

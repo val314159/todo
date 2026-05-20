@@ -15,9 +15,9 @@ TASKS = [
 ]
 
 RELATIONS = [
-    {"source_id": "buy-recipe-groceries", "kind": "depends_on", "target_id": "pick-new-recipe"},
-    {"source_id": "prep-recipe-ingredients", "kind": "depends_on", "target_id": "buy-recipe-groceries"},
-    {"source_id": "cook-something-new", "kind": "depends_on", "target_id": "prep-recipe-ingredients"},
+    {"source_id": "buy-recipe-groceries", "kind": "allows", "target_id": "pick-new-recipe"},
+    {"source_id": "prep-recipe-ingredients", "kind": "allows", "target_id": "buy-recipe-groceries"},
+    {"source_id": "cook-something-new", "kind": "allows", "target_id": "prep-recipe-ingredients"},
 ]
 
 
