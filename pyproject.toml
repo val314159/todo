@@ -9,13 +9,9 @@ dependencies = [
     "gevent==25.5.1",
     "gevent-websocket>=0.10.1",
     "mtd",
-    "psycopg2-binary>=2.9.12",
-]
-
-[tool.uv.workspace]
-members = [
-    "mtd",
+#    "psycopg2-binary>=2.9.12",
 ]
 
 [tool.uv.sources]
-mtd = { workspace = true }
+mtd = { path = "../mtd", editable = true }
+  
