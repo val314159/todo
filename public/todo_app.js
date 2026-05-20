@@ -4,10 +4,13 @@ const state = {
   priority: "all",
   sort: "due",
   query: "",
+  view: "tasks",
+  selectedTaskId: null,
 };
 
 const elts = {
   form: document.getElementById("taskForm"),
+  editor: document.getElementById("taskEditor"),
   editingId: document.getElementById("editingId"),
   title: document.getElementById("titleInput"),
   priority: document.getElementById("priorityInput"),
@@ -25,6 +28,16 @@ const elts = {
   priorityFilter: document.getElementById("priorityFilter"),
   sort: document.getElementById("sortSelect"),
   clearCompleted: document.getElementById("clearCompletedButton"),
+  tasksView: document.getElementById("tasksView"),
+  summaryView: document.getElementById("summaryView"),
+  viewMetric: document.getElementById("viewMetric"),
+  summaryOverdue: document.getElementById("summaryOverdue"),
+  summaryToday: document.getElementById("summaryToday"),
+  summaryUpcoming: document.getElementById("summaryUpcoming"),
+  summaryNoDate: document.getElementById("summaryNoDate"),
+  summaryDone: document.getElementById("summaryDone"),
+  summaryDoneBand: document.getElementById("summaryDoneBand"),
+  summaryDetail: document.getElementById("summaryDetail"),
   list: document.getElementById("taskList"),
   empty: document.getElementById("emptyState"),
   noMatch: document.getElementById("noMatchState"),
@@ -216,6 +229,10 @@ function renderTabs() {
     const selected = button.dataset.filter === state.filter;
     button.className = `filter-tab h-9 flex-1 rounded-md px-3 text-sm font-medium sm:flex-none ${selected ? "bg-zinc-950 text-white" : "text-zinc-600 hover:bg-zinc-100"}`;
   });
+  document.querySelectorAll(".view-tab").forEach((button) => {
+    const selected = button.dataset.view === state.view;
+    button.className = `view-tab inline-flex h-9 items-center gap-2 rounded px-3 text-sm font-semibold ${selected ? "bg-zinc-950 text-white shadow-sm" : "text-zinc-600 hover:bg-white"}`;
+  });
 }
 
 function taskRow(task) {
@@ -227,7 +244,7 @@ function taskRow(task) {
   const dependencies = task.dependencies || [];
   const dependencyLine = dependencies.length ? `
     <p class="mt-2 text-xs text-zinc-500">
-      depends on ${dependencies.map((dependency) => {
+      blocked by ${dependencies.map((dependency) => {
         const related = taskById(dependency.id);
         const label = related
           ? `${related.title} (${related.state})`
@@ -281,7 +298,147 @@ function render() {
   setPanelVisible(elts.noMatch, hasAnyTasks && !hasVisibleTasks);
   const active = state.tasks.filter((task) => !task.completed).length;
   elts.summary.textContent = `${visible.length} shown, ${active} active`;
+  elts.viewMetric.textContent = state.view === "summary"
+    ? `${active} active, ${state.tasks.length} total`
+    : `${visible.length} shown`;
+  elts.tasksView.classList.toggle("hidden", state.view !== "tasks");
+  elts.summaryView.classList.toggle("hidden", state.view !== "summary");
+  elts.editor.classList.toggle("hidden", state.view === "summary");
+  renderSummary(visible);
   if (window.lucide) lucide.createIcons();
+}
+
+function renderSummary(tasks) {
+  const groups = {
+    overdue: [],
+    today: [],
+    upcoming: [],
+    noDate: [],
+    done: [],
+  };
+  const now = new Date();
+  const todayKey = dateToInput(now);
+
+  for (const task of sortTasks(tasks)) {
+    if (task.completed) {
+      groups.done.push(task);
+      continue;
+    }
+    if (!task.due_at) {
+      groups.noDate.push(task);
+      continue;
+    }
+    const due = new Date(task.due_at);
+    if (Number.isNaN(due.getTime())) {
+      groups.noDate.push(task);
+      continue;
+    }
+    const dueKey = dateToInput(due);
+    if (due.getTime() < now.getTime() && dueKey !== todayKey) groups.overdue.push(task);
+    else if (dueKey === todayKey) groups.today.push(task);
+    else groups.upcoming.push(task);
+  }
+
+  renderSummaryGroup(elts.summaryOverdue, groups.overdue, "Nothing overdue.");
+  renderSummaryGroup(elts.summaryToday, groups.today, "Nothing due today.");
+  renderSummaryGroup(elts.summaryUpcoming, groups.upcoming.slice(0, 12), "No upcoming dated tasks.");
+  renderSummaryGroup(elts.summaryNoDate, groups.noDate, "No undated tasks.");
+  renderSummaryGroup(elts.summaryDone, groups.done.slice(0, 12), "No completed tasks.");
+  elts.summaryDoneBand.hidden = groups.done.length === 0;
+  const visibleIds = new Set(tasks.map((task) => task.id));
+  if (state.selectedTaskId && !visibleIds.has(state.selectedTaskId)) {
+    state.selectedTaskId = null;
+  }
+  renderSummaryDetail();
+}
+
+function renderSummaryGroup(list, tasks, emptyText) {
+  if (!tasks.length) {
+    list.innerHTML = `<li class="rounded-md border border-dashed border-zinc-200 bg-white/70 px-3 py-2 text-sm text-zinc-500">${emptyText}</li>`;
+    return;
+  }
+  list.innerHTML = tasks.map(summaryRow).join("");
+}
+
+function summaryRow(task) {
+  const dependencies = task.dependencies || [];
+  const blockers = dependencies.filter((dependency) => {
+    const related = taskById(dependency.id);
+    return related && related.state !== "DONE";
+  }).length;
+  const readinessChip = blockers
+    ? `<span class="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">Blocked ${blockers}</span>`
+    : dependencies.length && !task.completed
+      ? `<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">Ready</span>`
+    : "";
+  const duration = durationLabel(task.duration_minutes);
+  const durationChip = duration ? `<span class="text-zinc-500">${escapeHtml(duration)}</span>` : "";
+  const selected = task.id === state.selectedTaskId;
+  return `
+    <li class="summary-row group rounded-md border px-3 py-2 shadow-sm transition hover:-translate-y-0.5 hover:border-zinc-300 hover:shadow-md ${selected ? "border-zinc-950 bg-zinc-950 text-white" : "border-zinc-200 bg-white/90"}" data-id="${escapeHtml(task.id)}">
+      <label class="flex cursor-pointer items-start gap-2">
+        <input type="checkbox" title="Mark done" class="summary-toggle mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-950 focus:ring-zinc-900" ${task.completed ? "checked" : ""}>
+        <span class="min-w-0 flex-1">
+          <span class="block truncate text-sm font-semibold ${selected ? "text-white" : task.completed ? "text-zinc-500 line-through" : "text-zinc-950"}">${escapeHtml(task.title)}</span>
+          <span class="mt-1 flex flex-wrap items-center gap-2 text-xs">
+            <span class="${selected ? "text-zinc-200" : dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
+            ${durationChip}
+            ${readinessChip}
+          </span>
+        </span>
+      </label>
+    </li>
+  `;
+}
+
+function renderSummaryDetail() {
+  const task = state.selectedTaskId ? taskById(state.selectedTaskId) : null;
+  if (!task) {
+    elts.summaryDetail.innerHTML = `
+      <div class="flex min-h-32 items-center justify-center rounded-md border border-dashed border-zinc-200 bg-zinc-50 px-4 text-center text-sm text-zinc-500">
+        Select a summary task to inspect it.
+      </div>
+    `;
+    return;
+  }
+  const blockers = task.dependencies || [];
+  const blockerLine = blockers.length
+    ? blockers.map((dependency) => {
+        const related = taskById(dependency.id);
+        return related
+          ? `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(related.title)} (${escapeHtml(related.state)})</span>`
+          : `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(dependency.id)}</span>`;
+      }).join("")
+    : `<span class="text-sm text-zinc-500">No blockers.</span>`;
+  const duration = durationLabel(task.duration_minutes);
+  elts.summaryDetail.innerHTML = `
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[task.state] || stateClass.IDLE}">${escapeHtml(task.state)}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${escapeHtml(task.priority || "medium")}</span>
+          <span class="text-sm ${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
+          ${duration ? `<span class="text-sm text-zinc-500">${escapeHtml(duration)}</span>` : ""}
+        </div>
+        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(task.title)}</h2>
+        ${task.notes ? `<p class="mt-3 whitespace-pre-wrap text-sm leading-6 text-zinc-700">${escapeHtml(task.notes)}</p>` : `<p class="mt-3 text-sm text-zinc-500">No notes.</p>`}
+        <div class="mt-4">
+          <h3 class="text-xs font-bold uppercase tracking-wide text-zinc-500">Blocked by</h3>
+          <div class="mt-2 flex flex-wrap gap-2">${blockerLine}</div>
+        </div>
+      </div>
+      <div class="flex shrink-0 gap-2">
+        <button type="button" class="summary-edit inline-flex h-10 items-center gap-2 rounded-lg border border-zinc-300 bg-white px-3 text-sm font-semibold text-zinc-800 hover:bg-zinc-50">
+          <i data-lucide="pencil" class="h-4 w-4"></i>
+          <span>Edit</span>
+        </button>
+        <button type="button" class="summary-complete inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
+          <i data-lucide="${task.completed ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
+          <span>${task.completed ? "Reopen" : "Done"}</span>
+        </button>
+      </div>
+    </div>
+  `;
 }
 
 function taskById(id) {
@@ -524,6 +681,13 @@ document.querySelectorAll(".filter-tab").forEach((button) => {
   });
 });
 
+document.querySelectorAll(".view-tab").forEach((button) => {
+  button.addEventListener("click", () => {
+    state.view = button.dataset.view;
+    render();
+  });
+});
+
 elts.search.addEventListener("input", () => {
   state.query = elts.search.value;
   render();
@@ -550,6 +714,57 @@ elts.clearCompleted.addEventListener("click", async () => {
   } catch (error) {
     showError(error.message);
   }
+});
+
+elts.summaryView.addEventListener("change", async (event) => {
+  if (!event.target.classList.contains("summary-toggle")) return;
+  const row = event.target.closest("li[data-id]");
+  if (!row) return;
+  clearError();
+  try {
+    await api(`/api/tasks/${encodeURIComponent(row.dataset.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: event.target.checked ? "DONE" : "RUNNING" }),
+    });
+    await loadTasks();
+  } catch (error) {
+    event.target.checked = !event.target.checked;
+    showError(error.message);
+  }
+});
+
+elts.summaryView.addEventListener("click", async (event) => {
+  if (event.target.closest(".summary-toggle")) return;
+
+  if (event.target.closest(".summary-edit")) {
+    const task = state.selectedTaskId ? taskById(state.selectedTaskId) : null;
+    if (!task) return;
+    state.view = "tasks";
+    editTask(task);
+    render();
+    return;
+  }
+
+  if (event.target.closest(".summary-complete")) {
+    const task = state.selectedTaskId ? taskById(state.selectedTaskId) : null;
+    if (!task) return;
+    clearError();
+    try {
+      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
+      });
+      await loadTasks();
+    } catch (error) {
+      showError(error.message);
+    }
+    return;
+  }
+
+  const row = event.target.closest(".summary-row[data-id]");
+  if (!row) return;
+  state.selectedTaskId = row.dataset.id;
+  render();
 });
 
 elts.reload.addEventListener("click", loadTasks);

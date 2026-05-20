@@ -20,7 +20,7 @@
 </head>
 <body class="min-h-screen bg-zinc-100 text-zinc-950 antialiased">
   <div class="min-h-screen lg:flex">
-    <aside class="border-b border-zinc-200 bg-white lg:min-h-screen lg:w-[24rem] lg:border-b-0 lg:border-r">
+    <aside id="taskEditor" class="border-b border-zinc-200 bg-white lg:min-h-screen lg:w-[24rem] lg:border-b-0 lg:border-r">
       <div class="mx-auto flex max-w-6xl flex-col gap-5 p-4 sm:p-6 lg:max-w-none">
         <div>
           <p class="text-xs font-semibold uppercase text-zinc-500">Postgres workflow</p>
@@ -112,6 +112,20 @@
       <div class="mx-auto flex max-w-6xl flex-col gap-4 p-4 sm:p-6">
         <div id="errorBox" hidden class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"></div>
 
+        <div class="flex flex-col gap-3 rounded-lg border border-zinc-200 bg-white p-2 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+          <div class="inline-flex rounded-md bg-zinc-100 p-1" role="tablist" aria-label="Views">
+            <button type="button" data-view="tasks" class="view-tab inline-flex h-9 items-center gap-2 rounded px-3 text-sm font-semibold">
+              <i data-lucide="list-checks" class="h-4 w-4"></i>
+              <span>Tasks</span>
+            </button>
+            <button type="button" data-view="summary" class="view-tab inline-flex h-9 items-center gap-2 rounded px-3 text-sm font-semibold">
+              <i data-lucide="panel-top" class="h-4 w-4"></i>
+              <span>Summary</span>
+            </button>
+          </div>
+          <div id="viewMetric" class="px-2 text-sm font-medium text-zinc-600"></div>
+        </div>
+
         <section class="flex flex-col gap-3 border-b border-zinc-200 pb-4">
           <div class="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_auto_auto]">
             <label class="relative block">
@@ -147,7 +161,7 @@
           </div>
         </section>
 
-        <section>
+        <section id="tasksView">
           <div id="summaryLine" class="mb-3 text-sm text-zinc-600"></div>
           <ul id="taskList" class="grid gap-3"></ul>
           <div id="emptyState" class="hidden min-h-[18rem] flex-col items-center justify-center rounded-lg border border-dashed border-zinc-300 bg-white px-6 text-center">
@@ -160,6 +174,47 @@
             <h2 class="mt-3 text-lg font-semibold text-zinc-950">No matching tasks</h2>
             <p class="mt-1 max-w-sm text-sm text-zinc-600">Clear filters or search to see tasks.</p>
           </div>
+        </section>
+
+        <section id="summaryView" class="hidden">
+          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <div class="rounded-lg border border-red-200 bg-gradient-to-br from-red-50 to-white p-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-bold uppercase tracking-wide text-red-800">Overdue</h2>
+                <i data-lucide="alarm-clock" class="h-4 w-4 text-red-700"></i>
+              </div>
+              <ul id="summaryOverdue" class="mt-3 grid gap-2"></ul>
+            </div>
+            <div class="rounded-lg border border-amber-200 bg-gradient-to-br from-amber-50 to-white p-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-bold uppercase tracking-wide text-amber-900">Today</h2>
+                <i data-lucide="sun" class="h-4 w-4 text-amber-700"></i>
+              </div>
+              <ul id="summaryToday" class="mt-3 grid gap-2"></ul>
+            </div>
+            <div class="rounded-lg border border-sky-200 bg-gradient-to-br from-sky-50 to-white p-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-bold uppercase tracking-wide text-sky-900">Upcoming</h2>
+                <i data-lucide="calendar-days" class="h-4 w-4 text-sky-700"></i>
+              </div>
+              <ul id="summaryUpcoming" class="mt-3 grid gap-2"></ul>
+            </div>
+            <div class="rounded-lg border border-zinc-200 bg-gradient-to-br from-zinc-50 to-white p-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-bold uppercase tracking-wide text-zinc-700">No Date</h2>
+                <i data-lucide="inbox" class="h-4 w-4 text-zinc-500"></i>
+              </div>
+              <ul id="summaryNoDate" class="mt-3 grid gap-2"></ul>
+            </div>
+          </div>
+          <div id="summaryDoneBand" class="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/70 p-4">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-bold uppercase tracking-wide text-emerald-900">Done</h2>
+              <i data-lucide="circle-check" class="h-4 w-4 text-emerald-700"></i>
+            </div>
+            <ul id="summaryDone" class="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3"></ul>
+          </div>
+          <div id="summaryDetail" class="mt-4 rounded-lg border border-zinc-200 bg-white p-4 shadow-sm"></div>
         </section>
       </div>
     </main>
