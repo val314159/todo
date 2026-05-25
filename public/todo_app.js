@@ -69,6 +69,8 @@ const graphState = {
   connectMode: false,
   connectSourceId: null,
   selected: null,
+  editingEdge: false,
+  focusEdgeOverlay: false,
 };
 
 const priorityRank = { high: 0, medium: 1, low: 2 };
@@ -98,7 +100,7 @@ function clearError() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const response = await fetch(path.startsWith("/") ? path.slice(1) : path, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
@@ -112,7 +114,7 @@ async function api(path, options = {}) {
 async function loadTasks() {
   clearError();
   try {
-    const data = await api("/api/tasks");
+    const data = await api("api/tasks");
     state.tasks = data.tasks || [];
     renderDependencyChecklist();
     render();
@@ -575,12 +577,28 @@ function initGraph() {
       handleGraphConnectTap(node.id());
       return;
     }
+    cancelGraphEdgeEdit();
     graphState.selected = { type: "node", id: node.id() };
+    graphState.editingEdge = false;
     updateGraphEdgeOverlay();
     renderGraphDetail();
   });
 
   graphState.cy.on("tap", "edge", (event) => {
+    const edge = event.target;
+    cancelGraphEdgeEdit();
+    graphState.selected = {
+      type: "edge",
+      source: edge.data("source"),
+      target: edge.data("target"),
+      kind: edge.data("kind"),
+    };
+    graphState.editingEdge = false;
+    updateGraphEdgeOverlay();
+    renderGraphDetail();
+  });
+
+  graphState.cy.on("dbltap", "edge", (event) => {
     const edge = event.target;
     graphState.selected = {
       type: "edge",
@@ -588,17 +606,26 @@ function initGraph() {
       target: edge.data("target"),
       kind: edge.data("kind"),
     };
+    graphState.editingEdge = true;
+    graphState.focusEdgeOverlay = true;
     updateGraphEdgeOverlay();
     renderGraphDetail();
   });
 
   graphState.cy.on("tap", (event) => {
     if (event.target !== graphState.cy) return;
+    cancelGraphEdgeEdit();
     if (graphState.connectMode) {
       clearGraphConnectMode();
       return;
     }
-    graphState.selected = null;
+    graphState.selected = {
+      type: "edge",
+      source: graphState.selected.source,
+      target: graphState.selected.target,
+      kind: newKind,
+    };
+    graphState.editingEdge = false;
     updateGraphEdgeOverlay();
     renderGraphDetail();
   });
@@ -664,10 +691,23 @@ function selectedGraphEdge() {
   return edge.length ? edge : null;
 }
 
+function cancelGraphEdgeEdit() {
+  if (!graphState.editingEdge) return;
+  graphState.editingEdge = false;
+  graphState.focusEdgeOverlay = false;
+  if (graphState.selected && graphState.selected.type === "edge") {
+    elts.graphEdgeOverlay.value = graphState.selected.kind;
+    const detailInput = document.getElementById("graphEdgeKindInput");
+    if (detailInput) detailInput.value = graphState.selected.kind;
+  }
+  elts.graphEdgeOverlay.blur();
+  elts.graphEdgeOverlay.classList.add("hidden");
+}
+
 function updateGraphEdgeOverlay() {
   if (!elts.graphEdgeOverlay) return;
   const edge = selectedGraphEdge();
-  if (!edge || state.view !== "graph") {
+  if (!edge || state.view !== "graph" || !graphState.editingEdge) {
     elts.graphEdgeOverlay.classList.add("hidden");
     return;
   }
@@ -680,10 +720,18 @@ function updateGraphEdgeOverlay() {
   if (angle > 90 || angle < -90) angle += 180;
 
   elts.graphEdgeOverlay.value = graphState.selected.kind;
+  elts.graphEdgeOverlay.style.width = `${Math.max(44, graphState.selected.kind.length * 7 + 12)}px`;
   elts.graphEdgeOverlay.classList.remove("hidden");
   elts.graphEdgeOverlay.style.left = `${midX}px`;
   elts.graphEdgeOverlay.style.top = `${midY}px`;
   elts.graphEdgeOverlay.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+  if (graphState.focusEdgeOverlay) {
+    graphState.focusEdgeOverlay = false;
+    requestAnimationFrame(() => {
+      elts.graphEdgeOverlay.focus();
+      elts.graphEdgeOverlay.select();
+    });
+  }
 }
 
 function updateGraphStatus() {
@@ -717,7 +765,7 @@ async function handleGraphConnectTap(taskId) {
     return;
   }
   try {
-    const data = await api("/api/relations", {
+    const data = await api("api/relations", {
       method: "POST",
       body: JSON.stringify({
         source_id: graphState.connectSourceId,
@@ -858,7 +906,7 @@ async function saveSelectedGraphEdgeKind(input = null) {
   if (!kindInput) return;
   clearError();
   try {
-    const data = await api("/api/relations", {
+    const data = await api("api/relations", {
       method: "PATCH",
       body: JSON.stringify({
         source_id: graphState.selected.source,
@@ -868,15 +916,13 @@ async function saveSelectedGraphEdgeKind(input = null) {
       }),
     });
     const newKind = kindInput.value.trim().toLowerCase() || "allows";
-    graphState.selected = {
-      type: "edge",
-      source: graphState.selected.source,
-      target: graphState.selected.target,
-      kind: newKind,
-    };
+    graphState.selected = null;
+    graphState.editingEdge = false;
     elts.graphEdgeOverlay.value = newKind;
     applyTaskListPayload(data);
     render();
+    elts.graphEdgeOverlay.blur();
+    elts.graphEdgeOverlay.classList.add("hidden");
   } catch (error) {
     showError(error.message);
   }
@@ -1001,12 +1047,12 @@ elts.form.addEventListener("submit", async (event) => {
   elts.submit.disabled = true;
   try {
     if (id) {
-      await api(`/api/tasks/${encodeURIComponent(id)}`, {
+      await api(`api/tasks/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
     } else {
-      await api("/api/tasks", {
+      await api("api/tasks", {
         method: "POST",
         body: JSON.stringify(payload),
       });
@@ -1066,7 +1112,7 @@ elts.list.addEventListener("change", async (event) => {
   if (!row) return;
   clearError();
   try {
-    await api(`/api/tasks/${encodeURIComponent(row.dataset.id)}`, {
+    await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
       method: "PATCH",
       body: JSON.stringify({ state: event.target.checked ? "DONE" : "RUNNING" }),
     });
@@ -1091,7 +1137,7 @@ elts.list.addEventListener("click", async (event) => {
   if (event.target.closest(".task-state")) {
     clearError();
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ state: nextState(task.state) }),
       });
@@ -1106,7 +1152,7 @@ elts.list.addEventListener("click", async (event) => {
     if (!confirm("Delete this task?")) return;
     clearError();
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
+      await api(`api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
       if (elts.editingId.value === task.id) resetForm();
       await loadTasks();
     } catch (error) {
@@ -1134,7 +1180,7 @@ elts.graphNewTask.addEventListener("click", async () => {
   if (!title || !title.trim()) return;
   clearError();
   try {
-    await api("/api/tasks", {
+    await api("api/tasks", {
       method: "POST",
       body: JSON.stringify({
         title: title.trim(),
@@ -1194,7 +1240,7 @@ elts.clearCompleted.addEventListener("click", async () => {
   if (!done || !confirm(`Delete ${done} completed task${done === 1 ? "" : "s"}?`)) return;
   clearError();
   try {
-    await api("/api/tasks/clear-completed", { method: "POST", body: "{}" });
+    await api("api/tasks/clear-completed", { method: "POST", body: "{}" });
     resetForm();
     await loadTasks();
   } catch (error) {
@@ -1208,7 +1254,7 @@ elts.summaryView.addEventListener("change", async (event) => {
   if (!row) return;
   clearError();
   try {
-    await api(`/api/tasks/${encodeURIComponent(row.dataset.id)}`, {
+    await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
       method: "PATCH",
       body: JSON.stringify({ state: event.target.checked ? "DONE" : "RUNNING" }),
     });
@@ -1236,7 +1282,7 @@ elts.summaryView.addEventListener("click", async (event) => {
     if (!task) return;
     clearError();
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
       });
@@ -1257,6 +1303,7 @@ elts.graphDetail.addEventListener("click", async (event) => {
   if (!graphState.selected) return;
 
   if (event.target.closest(".graph-edit-task")) {
+    cancelGraphEdgeEdit();
     if (graphState.selected.type !== "node") return;
     const task = taskById(graphState.selected.id);
     if (!task) return;
@@ -1267,12 +1314,13 @@ elts.graphDetail.addEventListener("click", async (event) => {
   }
 
   if (event.target.closest(".graph-complete-task")) {
+    cancelGraphEdgeEdit();
     if (graphState.selected.type !== "node") return;
     const task = taskById(graphState.selected.id);
     if (!task) return;
     clearError();
     try {
-      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
       });
@@ -1284,10 +1332,11 @@ elts.graphDetail.addEventListener("click", async (event) => {
   }
 
   if (event.target.closest(".graph-delete-edge")) {
+    cancelGraphEdgeEdit();
     if (graphState.selected.type !== "edge") return;
     clearError();
     try {
-      const data = await api("/api/relations", {
+      const data = await api("api/relations", {
         method: "DELETE",
         body: JSON.stringify({
           source_id: graphState.selected.source,
@@ -1323,16 +1372,16 @@ elts.graphEdgeOverlay.addEventListener("keydown", async (event) => {
   }
   if (event.key === "Escape") {
     event.preventDefault();
-    updateGraphEdgeOverlay();
-    elts.graphCanvas.focus();
+    cancelGraphEdgeEdit();
   }
 });
 
 elts.graphEdgeOverlay.addEventListener("blur", () => {
-  updateGraphEdgeOverlay();
+  if (graphState.editingEdge) cancelGraphEdgeEdit();
 });
 
 elts.graphEdgeOverlay.addEventListener("input", (event) => {
+  event.target.style.width = `${Math.max(44, event.target.value.length * 7 + 12)}px`;
   const detailInput = document.getElementById("graphEdgeKindInput");
   if (detailInput) detailInput.value = event.target.value;
 });

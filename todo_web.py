@@ -9,6 +9,7 @@ from mtd.lib.task_store import connect, create_task, get_task, list_tasks, norma
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8080"))
 ROOT = os.getenv("ROOT", "./public")
+APP_PREFIX = os.getenv("APP_PREFIX", "/todo").rstrip("/") or "/"
 PRIORITIES = ("low", "medium", "high")
 
 app = bottle.Bottle()
@@ -43,6 +44,29 @@ def json_response(payload, status=200):
     bottle.response.status = status
     bottle.response.content_type = "application/json"
     return payload
+
+
+def route_path(path=""):
+    if APP_PREFIX == "/":
+        return "/" + path.lstrip("/")
+    if not path:
+        return APP_PREFIX
+    return f"{APP_PREFIX}/{path.lstrip('/')}"
+
+
+def index_path():
+    if APP_PREFIX == "/":
+        return "/"
+    return f"{APP_PREFIX}/"
+
+
+def serve_public_text(filename):
+    try:
+        with open(f"{ROOT}/{filename}") as f:
+            for line in f.readlines():
+                yield line.replace("BUST_CACHE", f"q={now_iso()}")
+    except FileNotFoundError:
+        raise bottle.HTTPError(404, "File does not exist.\n")
 
 
 def normalize_title(value):
@@ -220,27 +244,37 @@ def error_json(error):
     return str(body or error.status) + "\n"
 
 
-@app.get("<path:path><leaf>.<ext:re:html>")
-@app.get("<path:path><leaf>.<ext:re:js>")
+@app.get(index_path())
 @no_cache
-def htmlfile(path="", leaf="index", ext=None):
-    try:
-        with open(f"{ROOT}/{path}/{leaf}.{ext}") as f:
-            for line in f.readlines():
-                yield line.replace("BUST_CACHE", f"q={now_iso()}")
-    except FileNotFoundError:
-        raise bottle.HTTPError(404, "File does not exist.\n")
+def index():
+    yield from serve_public_text("index.html")
 
 
-@app.get("<path:path>")
+@app.get(route_path("index.html"))
+@no_cache
+def index_html():
+    yield from serve_public_text("index.html")
+
+
+@app.get(route_path("todo_app.js"))
+@no_cache
+def todo_app_js():
+    yield from serve_public_text("todo_app.js")
+
+
+@app.get(route_path("favicon.ico"))
+@no_cache
+def favicon():
+    return bottle.static_file("favicon.ico", root=ROOT)
+
+
+@app.get(route_path("<path:path>"))
 @no_cache
 def staticfile(path):
-    if path.endswith("/"):
-        return bottle.redirect(f"{path}index.html?q={now_iso()}")
     return bottle.static_file(path, root=ROOT)
 
 
-@app.get("/api/tasks")
+@app.get(route_path("api/tasks"))
 @no_cache
 def list_tasks_route():
     with connect() as con:
@@ -259,7 +293,7 @@ def list_tasks_route():
     return json_response({"tasks": [row_to_task(task) for task in tasks]})
 
 
-@app.post("/api/tasks")
+@app.post(route_path("api/tasks"))
 @no_cache
 def create_task_route():
     payload = require_json()
@@ -294,7 +328,7 @@ def create_task_route():
     return json_response({"task": row_to_task(task)}, status=201)
 
 
-@app.patch("/api/tasks/<task_id>")
+@app.patch(route_path("api/tasks/<task_id>"))
 @no_cache
 def update_task_route(task_id):
     payload = require_json()
@@ -348,7 +382,7 @@ def update_task_route(task_id):
     return json_response({"task": row_to_task(task)})
 
 
-@app.post("/api/relations")
+@app.post(route_path("api/relations"))
 @no_cache
 def create_relation():
     payload = require_json()
@@ -379,7 +413,7 @@ def create_relation():
         }, status=201)
 
 
-@app.patch("/api/relations")
+@app.patch(route_path("api/relations"))
 @no_cache
 def update_relation():
     payload = require_json()
@@ -418,7 +452,7 @@ def update_relation():
         })
 
 
-@app.delete("/api/relations")
+@app.delete(route_path("api/relations"))
 @no_cache
 def delete_relation():
     payload = require_json()
@@ -440,7 +474,7 @@ def delete_relation():
         })
 
 
-@app.delete("/api/tasks/<task_id>")
+@app.delete(route_path("api/tasks/<task_id>"))
 @no_cache
 def delete_task(task_id):
     with connect() as con:
@@ -458,7 +492,7 @@ def delete_task(task_id):
     return json_response({"deleted": task_id})
 
 
-@app.post("/api/tasks/clear-completed")
+@app.post(route_path("api/tasks/clear-completed"))
 @no_cache
 def clear_completed():
     with connect() as con:
@@ -476,6 +510,18 @@ def clear_completed():
                 "updated_at:replace": stamp,
             })
     return json_response({"deleted": deleted})
+
+
+if APP_PREFIX != "/":
+    @app.get("/")
+    @no_cache
+    def root_redirect():
+        return bottle.redirect(f"{APP_PREFIX}/")
+
+    @app.get(APP_PREFIX)
+    @no_cache
+    def prefix_redirect():
+        return bottle.redirect(f"{APP_PREFIX}/")
 
 
 def main():
