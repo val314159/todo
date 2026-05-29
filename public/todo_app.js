@@ -49,7 +49,7 @@ const elts = {
   graphLayout: document.getElementById("graphLayoutButton"),
   graphHideDone: document.getElementById("graphHideDoneInput"),
   graphNodeOverlay: document.getElementById("graphNodeOverlayInput"),
-  graphConnectHandle: document.getElementById("graphConnectHandle"),
+  graphConnectHandles: document.getElementById("graphConnectHandles"),
   graphConnectWire: document.getElementById("graphConnectWire"),
   list: document.getElementById("taskList"),
   empty: document.getElementById("emptyState"),
@@ -94,6 +94,15 @@ const stateClass = {
   READY: "border-teal-200 bg-teal-50 text-teal-700",
   ERROR: "border-red-200 bg-red-50 text-red-700",
   DONE: "border-zinc-300 bg-zinc-100 text-zinc-500",
+};
+
+const graphNodeColors = {
+  IDLE: { background: "#ffffff", border: "#18181b" },
+  AWAITING: { background: "#f0f9ff", border: "#18181b" },
+  READY: { background: "#ecfdf5", border: "#18181b" },
+  RUNNING: { background: "#dcfce7", border: "#18181b" },
+  ERROR: { background: "#fef2f2", border: "#18181b" },
+  DONE: { background: "#f4f4f5", border: "#18181b" },
 };
 
 function showError(message) {
@@ -835,10 +844,14 @@ function updateGraphNodeOverlay() {
   }
 
   const box = node.renderedBoundingBox({ includeLabels: false });
+  const task = taskById(node.id());
+  const colors = graphNodeColors[task?.state || "IDLE"] || graphNodeColors.IDLE;
   elts.graphNodeOverlay.style.left = `${box.x1}px`;
   elts.graphNodeOverlay.style.top = `${box.y1}px`;
   elts.graphNodeOverlay.style.width = `${Math.max(132, box.w)}px`;
   elts.graphNodeOverlay.style.height = `${Math.max(48, box.h)}px`;
+  elts.graphNodeOverlay.style.backgroundColor = colors.background;
+  elts.graphNodeOverlay.style.borderColor = colors.border;
   elts.graphNodeOverlay.classList.remove("hidden");
   if (graphState.focusNodeOverlay) {
     graphState.focusNodeOverlay = false;
@@ -923,17 +936,30 @@ function updateGraphEdgeOverlay() {
 }
 
 function updateGraphConnectHandle() {
-  if (!elts.graphConnectHandle) return;
+  if (!elts.graphConnectHandles) return;
   const node = selectedGraphNode();
   if (!node || state.view !== "graph" || graphState.editingNode || graphState.connectDrag) {
-    elts.graphConnectHandle.classList.add("hidden");
+    elts.graphConnectHandles.classList.add("hidden");
     return;
   }
   const box = node.renderedBoundingBox({ includeLabels: false });
-  elts.graphConnectHandle.style.left = `${box.x2 - 3}px`;
-  elts.graphConnectHandle.style.top = `${box.y1 + box.h / 2}px`;
-  elts.graphConnectHandle.style.transform = "translate(-50%, -50%)";
-  elts.graphConnectHandle.classList.remove("hidden");
+  const points = graphHandlePoints(box);
+  elts.graphConnectHandles.querySelectorAll(".graph-connect-handle").forEach((handle) => {
+    const point = points[handle.dataset.side] || points.right;
+    handle.style.left = `${point.x}px`;
+    handle.style.top = `${point.y}px`;
+    handle.style.transform = "translate(-50%, -50%)";
+  });
+  elts.graphConnectHandles.classList.remove("hidden");
+}
+
+function graphHandlePoints(box) {
+  return {
+    top: { x: box.x1 + box.w / 2, y: box.y1 },
+    right: { x: box.x2, y: box.y1 + box.h / 2 },
+    bottom: { x: box.x1 + box.w / 2, y: box.y2 },
+    left: { x: box.x1, y: box.y1 + box.h / 2 },
+  };
 }
 
 function updateGraphConnectWire() {
@@ -1012,6 +1038,43 @@ async function createGraphRelation(sourceId, targetId) {
   } catch (error) {
     showError(error.message);
   }
+}
+
+async function deleteSelectedGraphElement() {
+  if (state.view !== "graph" || !graphState.selected || graphState.editingNode || graphState.editingEdge) return;
+  clearError();
+  const selected = graphState.selected;
+  try {
+    if (selected.type === "edge") {
+      const data = await api("api/relations", {
+        method: "DELETE",
+        body: JSON.stringify({
+          source_id: selected.source,
+          target_id: selected.target,
+          kind: selected.kind,
+        }),
+      });
+      graphState.selected = null;
+      applyTaskListPayload(data);
+      render();
+      return;
+    }
+
+    if (selected.type === "node") {
+      await api(`api/tasks/${encodeURIComponent(selected.id)}`, { method: "DELETE" });
+      if (elts.editingId.value === selected.id) resetForm();
+      graphState.selected = null;
+      await loadTasks();
+    }
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+function isTypingTarget(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  return target.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
 function updateGraphStatus() {
@@ -1688,15 +1751,20 @@ elts.graphEdgeOverlay.addEventListener("input", (event) => {
   if (detailInput) detailInput.value = event.target.value;
 });
 
-elts.graphConnectHandle.addEventListener("pointerdown", (event) => {
+elts.graphConnectHandles.addEventListener("pointerdown", (event) => {
+  const handle = event.target.closest(".graph-connect-handle");
+  if (!handle) return;
   const node = selectedGraphNode();
   if (!node) return;
   event.preventDefault();
   event.stopPropagation();
   const box = node.renderedBoundingBox({ includeLabels: false });
+  const side = handle.dataset.side || "right";
+  const start = graphHandlePoints(box)[side] || graphHandlePoints(box).right;
   graphState.connectDrag = {
     source: node.id(),
-    start: { x: box.x2, y: box.y1 + box.h / 2 },
+    sourceSide: side,
+    start,
     pointer: graphPointFromClient(event.clientX, event.clientY),
     target: null,
   };
@@ -1720,6 +1788,13 @@ window.addEventListener("pointerup", async (event) => {
   clearGraphConnectTarget();
   updateGraphOverlays();
   if (target) await createGraphRelation(source, target);
+});
+
+window.addEventListener("keydown", async (event) => {
+  if (event.key !== "Delete" || !event.shiftKey || isTypingTarget(event.target)) return;
+  if (state.view !== "graph" || !graphState.selected) return;
+  event.preventDefault();
+  await deleteSelectedGraphElement();
 });
 
 elts.reload.addEventListener("click", loadTasks);
