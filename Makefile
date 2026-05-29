@@ -5,6 +5,9 @@ UV := uv --cache-dir .uv-caches
 serve: .venv
 	HOST=0 PORT=8181 $(UV) run --env-file .env python todo_web.py
 
+serve2: .venv
+	HOST=0 PORT=8282 $(UV) run --env-file .env python todo_web.py
+
 web: .venv
 	$(UV) run --env-file .env python todo_web.py
 

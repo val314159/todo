@@ -48,6 +48,9 @@ const elts = {
   graphFit: document.getElementById("graphFitButton"),
   graphLayout: document.getElementById("graphLayoutButton"),
   graphHideDone: document.getElementById("graphHideDoneInput"),
+  graphNodeOverlay: document.getElementById("graphNodeOverlayInput"),
+  graphConnectHandle: document.getElementById("graphConnectHandle"),
+  graphConnectWire: document.getElementById("graphConnectWire"),
   list: document.getElementById("taskList"),
   empty: document.getElementById("emptyState"),
   noMatch: document.getElementById("noMatchState"),
@@ -69,7 +72,10 @@ const graphState = {
   hasRendered: false,
   connectMode: false,
   connectSourceId: null,
+  connectDrag: null,
   selected: null,
+  editingNode: false,
+  focusNodeOverlay: false,
   editingEdge: false,
   focusEdgeOverlay: false,
 };
@@ -580,6 +586,15 @@ function initGraph() {
         },
       },
       {
+        selector: "node.connect-target",
+        style: {
+          "border-color": "#0f766e",
+          "border-width": 4,
+          "overlay-opacity": 0.12,
+          "overlay-color": "#0f766e",
+        },
+      },
+      {
         selector: "edge:selected",
         style: {
           "line-color": "#18181b",
@@ -596,15 +611,21 @@ function initGraph() {
       handleGraphConnectTap(node.id());
       return;
     }
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     graphState.selected = { type: "node", id: node.id() };
     graphState.editingEdge = false;
-    updateGraphEdgeOverlay();
+    updateGraphOverlays();
     renderGraphDetail();
+  });
+
+  graphState.cy.on("dbltap", "node", (event) => {
+    startGraphNodeEdit(event.target);
   });
 
   graphState.cy.on("tap", "edge", (event) => {
     const edge = event.target;
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     graphState.selected = {
       type: "edge",
@@ -613,12 +634,13 @@ function initGraph() {
       kind: edge.data("kind"),
     };
     graphState.editingEdge = false;
-    updateGraphEdgeOverlay();
+    updateGraphOverlays();
     renderGraphDetail();
   });
 
   graphState.cy.on("dbltap", "edge", (event) => {
     const edge = event.target;
+    cancelGraphNodeEdit();
     graphState.selected = {
       type: "edge",
       source: edge.data("source"),
@@ -627,12 +649,13 @@ function initGraph() {
     };
     graphState.editingEdge = true;
     graphState.focusEdgeOverlay = true;
-    updateGraphEdgeOverlay();
+    updateGraphOverlays();
     renderGraphDetail();
   });
 
   graphState.cy.on("tap", (event) => {
     if (event.target !== graphState.cy) return;
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     if (graphState.connectMode) {
       clearGraphConnectMode();
@@ -640,7 +663,7 @@ function initGraph() {
     }
     graphState.selected = null;
     graphState.editingEdge = false;
-    updateGraphEdgeOverlay();
+    updateGraphOverlays();
     renderGraphDetail();
   });
 
@@ -648,7 +671,7 @@ function initGraph() {
     saveGraphPosition(event.target.id(), event.target.position());
   });
 
-  graphState.cy.on("pan zoom position render", updateGraphEdgeOverlay);
+  graphState.cy.on("pan zoom position render", updateGraphOverlays);
 }
 
 function renderGraph(tasks) {
@@ -675,7 +698,7 @@ function renderGraph(tasks) {
   restoreGraphSelection();
   renderGraphDetail();
   updateGraphStatus();
-  updateGraphEdgeOverlay();
+  updateGraphOverlays();
 }
 
 function runGraphLayout(fit = true, persist = false) {
@@ -757,7 +780,7 @@ function restoreGraphSelection() {
   ));
   if (edge.length) edge.select();
   else graphState.selected = null;
-  updateGraphEdgeOverlay();
+  updateGraphOverlays();
 }
 
 function selectedGraphEdge() {
@@ -768,6 +791,92 @@ function selectedGraphEdge() {
     graphState.selected.target,
   ));
   return edge.length ? edge : null;
+}
+
+function selectedGraphNode() {
+  if (!graphState.cy || !graphState.selected || graphState.selected.type !== "node") return null;
+  const node = graphState.cy.getElementById(graphState.selected.id);
+  return node.length ? node : null;
+}
+
+function updateGraphOverlays() {
+  updateGraphNodeOverlay();
+  updateGraphEdgeOverlay();
+  updateGraphConnectHandle();
+  updateGraphConnectWire();
+}
+
+function startGraphNodeEdit(node) {
+  const task = taskById(node.id());
+  if (!task) return;
+  cancelGraphEdgeEdit();
+  graphState.selected = { type: "node", id: node.id() };
+  graphState.editingNode = true;
+  graphState.focusNodeOverlay = true;
+  elts.graphNodeOverlay.value = task.title || "";
+  updateGraphOverlays();
+  renderGraphDetail();
+}
+
+function cancelGraphNodeEdit() {
+  if (!graphState.editingNode) return;
+  graphState.editingNode = false;
+  graphState.focusNodeOverlay = false;
+  elts.graphNodeOverlay.blur();
+  elts.graphNodeOverlay.classList.add("hidden");
+}
+
+function updateGraphNodeOverlay() {
+  if (!elts.graphNodeOverlay) return;
+  const node = selectedGraphNode();
+  if (!node || state.view !== "graph" || !graphState.editingNode) {
+    elts.graphNodeOverlay.classList.add("hidden");
+    return;
+  }
+
+  const box = node.renderedBoundingBox({ includeLabels: false });
+  elts.graphNodeOverlay.style.left = `${box.x1}px`;
+  elts.graphNodeOverlay.style.top = `${box.y1}px`;
+  elts.graphNodeOverlay.style.width = `${Math.max(132, box.w)}px`;
+  elts.graphNodeOverlay.style.height = `${Math.max(48, box.h)}px`;
+  elts.graphNodeOverlay.classList.remove("hidden");
+  if (graphState.focusNodeOverlay) {
+    graphState.focusNodeOverlay = false;
+    requestAnimationFrame(() => {
+      elts.graphNodeOverlay.focus();
+      elts.graphNodeOverlay.select();
+    });
+  }
+}
+
+async function saveSelectedGraphNodeTitle(input = null) {
+  if (!graphState.selected || graphState.selected.type !== "node") return;
+  const titleInput = input || elts.graphNodeOverlay;
+  const title = titleInput.value.trim();
+  if (!title) {
+    showError("Task title is required.");
+    return;
+  }
+  const taskId = graphState.selected.id;
+  clearError();
+  graphState.editingNode = false;
+  graphState.focusNodeOverlay = false;
+  elts.graphNodeOverlay.classList.add("hidden");
+  try {
+    const data = await api(`api/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+    const index = state.tasks.findIndex((task) => task.id === taskId);
+    if (index !== -1 && data.task) state.tasks[index] = data.task;
+    graphState.selected = { type: "node", id: taskId };
+    renderDependencyChecklist();
+    render();
+  } catch (error) {
+    graphState.editingNode = true;
+    elts.graphNodeOverlay.classList.remove("hidden");
+    showError(error.message);
+  }
 }
 
 function cancelGraphEdgeEdit() {
@@ -813,7 +922,107 @@ function updateGraphEdgeOverlay() {
   }
 }
 
+function updateGraphConnectHandle() {
+  if (!elts.graphConnectHandle) return;
+  const node = selectedGraphNode();
+  if (!node || state.view !== "graph" || graphState.editingNode || graphState.connectDrag) {
+    elts.graphConnectHandle.classList.add("hidden");
+    return;
+  }
+  const box = node.renderedBoundingBox({ includeLabels: false });
+  elts.graphConnectHandle.style.left = `${box.x2 - 3}px`;
+  elts.graphConnectHandle.style.top = `${box.y1 + box.h / 2}px`;
+  elts.graphConnectHandle.style.transform = "translate(-50%, -50%)";
+  elts.graphConnectHandle.classList.remove("hidden");
+}
+
+function updateGraphConnectWire() {
+  if (!elts.graphConnectWire) return;
+  const drag = graphState.connectDrag;
+  if (!drag || state.view !== "graph") {
+    elts.graphConnectWire.classList.add("hidden");
+    return;
+  }
+  const dx = drag.pointer.x - drag.start.x;
+  const dy = drag.pointer.y - drag.start.y;
+  const length = Math.hypot(dx, dy);
+  const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+  elts.graphConnectWire.style.left = `${drag.start.x}px`;
+  elts.graphConnectWire.style.top = `${drag.start.y}px`;
+  elts.graphConnectWire.style.width = `${length}px`;
+  elts.graphConnectWire.style.transform = `rotate(${angle}deg)`;
+  elts.graphConnectWire.classList.remove("hidden");
+}
+
+function graphPointFromClient(clientX, clientY) {
+  const rect = elts.graphCanvas.getBoundingClientRect();
+  return {
+    x: clientX - rect.left,
+    y: clientY - rect.top,
+  };
+}
+
+function graphNodeAtPoint(point, skipId = null) {
+  if (!graphState.cy) return null;
+  let match = null;
+  graphState.cy.nodes().forEach((node) => {
+    if (skipId && node.id() === skipId) return;
+    const box = node.renderedBoundingBox({ includeLabels: false });
+    if (point.x >= box.x1 && point.x <= box.x2 && point.y >= box.y1 && point.y <= box.y2) {
+      match = node;
+    }
+  });
+  return match;
+}
+
+function clearGraphConnectTarget() {
+  if (!graphState.cy) return;
+  graphState.cy.nodes(".connect-target").removeClass("connect-target");
+}
+
+function updateGraphConnectDrag(clientX, clientY) {
+  const drag = graphState.connectDrag;
+  if (!drag) return;
+  const pointer = graphPointFromClient(clientX, clientY);
+  const target = graphNodeAtPoint(pointer, drag.source);
+  clearGraphConnectTarget();
+  if (target) target.addClass("connect-target");
+  drag.pointer = pointer;
+  drag.target = target ? target.id() : null;
+  updateGraphStatus();
+  updateGraphConnectWire();
+}
+
+async function createGraphRelation(sourceId, targetId) {
+  if (!sourceId || !targetId || sourceId === targetId) return;
+  clearError();
+  try {
+    const data = await api("api/relations", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: sourceId,
+        target_id: targetId,
+        kind: "allows",
+      }),
+    });
+    applyTaskListPayload(data);
+    graphState.selected = { type: "edge", source: sourceId, target: targetId, kind: "allows" };
+    clearGraphConnectMode();
+    render();
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
 function updateGraphStatus() {
+  if (graphState.connectDrag) {
+    elts.graphStatus.classList.remove("hidden");
+    elts.graphStatus.textContent = graphState.connectDrag.target
+      ? "Release to connect."
+      : "Drag onto another task box.";
+    elts.graphConnect.classList.remove("bg-zinc-950", "text-white");
+    return;
+  }
   if (!graphState.connectMode) {
     elts.graphStatus.classList.add("hidden");
     elts.graphStatus.textContent = "";
@@ -830,6 +1039,9 @@ function updateGraphStatus() {
 function clearGraphConnectMode() {
   graphState.connectMode = false;
   graphState.connectSourceId = null;
+  graphState.connectDrag = null;
+  clearGraphConnectTarget();
+  updateGraphOverlays();
   updateGraphStatus();
 }
 
@@ -844,18 +1056,7 @@ async function handleGraphConnectTap(taskId) {
     return;
   }
   try {
-    const data = await api("api/relations", {
-      method: "POST",
-      body: JSON.stringify({
-        source_id: graphState.connectSourceId,
-        target_id: taskId,
-        kind: "allows",
-      }),
-    });
-    applyTaskListPayload(data);
-    graphState.selected = { type: "edge", source: graphState.connectSourceId, target: taskId, kind: "allows" };
-    clearGraphConnectMode();
-    render();
+    await createGraphRelation(graphState.connectSourceId, taskId);
   } catch (error) {
     showError(error.message);
   }
@@ -1278,9 +1479,12 @@ elts.graphNewTask.addEventListener("click", async () => {
 });
 
 elts.graphConnect.addEventListener("click", () => {
+  cancelGraphNodeEdit();
+  cancelGraphEdgeEdit();
   graphState.connectMode = !graphState.connectMode;
   graphState.connectSourceId = null;
   updateGraphStatus();
+  updateGraphOverlays();
 });
 
 elts.graphFit.addEventListener("click", () => {
@@ -1382,6 +1586,7 @@ elts.graphDetail.addEventListener("click", async (event) => {
   if (!graphState.selected) return;
 
   if (event.target.closest(".graph-edit-task")) {
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     if (graphState.selected.type !== "node") return;
     const task = taskById(graphState.selected.id);
@@ -1393,6 +1598,7 @@ elts.graphDetail.addEventListener("click", async (event) => {
   }
 
   if (event.target.closest(".graph-complete-task")) {
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     if (graphState.selected.type !== "node") return;
     const task = taskById(graphState.selected.id);
@@ -1411,6 +1617,7 @@ elts.graphDetail.addEventListener("click", async (event) => {
   }
 
   if (event.target.closest(".graph-delete-edge")) {
+    cancelGraphNodeEdit();
     cancelGraphEdgeEdit();
     if (graphState.selected.type !== "edge") return;
     clearError();
@@ -1443,6 +1650,22 @@ elts.graphDetail.addEventListener("input", (event) => {
   elts.graphEdgeOverlay.value = event.target.value;
 });
 
+elts.graphNodeOverlay.addEventListener("keydown", async (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    await saveSelectedGraphNodeTitle(event.target);
+    return;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    cancelGraphNodeEdit();
+  }
+});
+
+elts.graphNodeOverlay.addEventListener("blur", async () => {
+  if (graphState.editingNode) await saveSelectedGraphNodeTitle(elts.graphNodeOverlay);
+});
+
 elts.graphEdgeOverlay.addEventListener("keydown", async (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -1463,6 +1686,40 @@ elts.graphEdgeOverlay.addEventListener("input", (event) => {
   event.target.style.width = `${Math.max(44, event.target.value.length * 7 + 12)}px`;
   const detailInput = document.getElementById("graphEdgeKindInput");
   if (detailInput) detailInput.value = event.target.value;
+});
+
+elts.graphConnectHandle.addEventListener("pointerdown", (event) => {
+  const node = selectedGraphNode();
+  if (!node) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const box = node.renderedBoundingBox({ includeLabels: false });
+  graphState.connectDrag = {
+    source: node.id(),
+    start: { x: box.x2, y: box.y1 + box.h / 2 },
+    pointer: graphPointFromClient(event.clientX, event.clientY),
+    target: null,
+  };
+  updateGraphConnectDrag(event.clientX, event.clientY);
+  updateGraphStatus();
+  updateGraphOverlays();
+});
+
+window.addEventListener("pointermove", (event) => {
+  if (!graphState.connectDrag) return;
+  event.preventDefault();
+  updateGraphConnectDrag(event.clientX, event.clientY);
+});
+
+window.addEventListener("pointerup", async (event) => {
+  if (!graphState.connectDrag) return;
+  event.preventDefault();
+  updateGraphConnectDrag(event.clientX, event.clientY);
+  const { source, target } = graphState.connectDrag;
+  graphState.connectDrag = null;
+  clearGraphConnectTarget();
+  updateGraphOverlays();
+  if (target) await createGraphRelation(source, target);
 });
 
 elts.reload.addEventListener("click", loadTasks);
