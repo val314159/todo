@@ -1790,12 +1790,15 @@ window.addEventListener("pointerup", async (event) => {
   if (target) await createGraphRelation(source, target);
 });
 
-window.addEventListener("keydown", async (event) => {
-  if (event.key !== "Delete" || !event.shiftKey || isTypingTarget(event.target)) return;
+document.addEventListener("keydown", async (event) => {
+  const key = String(event.key || "").toLowerCase();
+  if (!event.shiftKey) return;
+  if (key !== "delete" && key !== "backspace") return;
+  if (isTypingTarget(event.target)) return;
   if (state.view !== "graph" || !graphState.selected) return;
   event.preventDefault();
   await deleteSelectedGraphElement();
-});
+}, true);
 
 elts.reload.addEventListener("click", loadTasks);
 elts.cancelEdit.addEventListener("click", resetForm);
