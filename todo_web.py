@@ -115,6 +115,28 @@ def normalize_duration(value):
     return duration
 
 
+def normalize_graph_position(value):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, dict):
+        raise bottle.HTTPError(400, "Graph position must be an object.\n")
+    try:
+        x = float(value.get("x"))
+        y = float(value.get("y"))
+    except (TypeError, ValueError):
+        raise bottle.HTTPError(400, "Graph position must include numeric x and y.\n")
+    if abs(x) > 100000 or abs(y) > 100000:
+        raise bottle.HTTPError(400, "Graph position is out of range.\n")
+    return {"x": round(x, 2), "y": round(y, 2)}
+
+
+def graph_position_for_response(value):
+    try:
+        return normalize_graph_position(value)
+    except bottle.HTTPError:
+        return None
+
+
 def normalize_dependency_ids(value, task_id=None):
     if value in (None, ""):
         return []
@@ -222,6 +244,7 @@ def row_to_task(task):
         "due_at": task.get("deadline"),
         "due_has_time": bool(task.get("due_has_time")),
         "duration_minutes": task.get("duration_minutes"),
+        "graph_position": graph_position_for_response(task.get("graph_position")),
         "notes": task.get("notes") or "",
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
@@ -347,6 +370,8 @@ def update_task_route(task_id):
         update["due_has_time:replace"] = bool(payload.get("due_has_time")) if due_at else False
     if "duration_minutes" in payload:
         update["duration_minutes:replace"] = normalize_duration(payload.get("duration_minutes"))
+    if "graph_position" in payload:
+        update["graph_position:replace"] = normalize_graph_position(payload.get("graph_position"))
     if "dependency_ids" in payload:
         dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
     if "completed" in payload:

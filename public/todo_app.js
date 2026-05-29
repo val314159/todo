@@ -66,6 +66,7 @@ const graphState = {
   cy: null,
   direction: "LR",
   hideDone: false,
+  hasRendered: false,
   connectMode: false,
   connectSourceId: null,
   selected: null,
@@ -468,20 +469,38 @@ function edgeId(sourceId, kind, targetId) {
   return `${sourceId}::${kind}::${targetId}`;
 }
 
+function visibleGraphTasks(tasks) {
+  return graphState.hideDone ? tasks.filter((task) => !task.completed) : tasks;
+}
+
+function graphPosition(task) {
+  const position = task.graph_position;
+  if (!position) return null;
+  const x = Number(position.x);
+  const y = Number(position.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
 function graphElements(tasks) {
-  const visible = graphState.hideDone ? tasks.filter((task) => !task.completed) : tasks;
+  const visible = visibleGraphTasks(tasks);
   const visibleIds = new Set(visible.map((task) => task.id));
-  const nodes = visible.map((task) => ({
-    data: {
-      id: task.id,
-      label: task.title,
-      state: task.state,
-      priority: task.priority || "medium",
-      due: dueLabelForTask(task),
-      duration: durationLabel(task.duration_minutes),
-    },
-    classes: `state-${String(task.state || "IDLE").toLowerCase()} priority-${task.priority || "medium"}`,
-  }));
+  const nodes = visible.map((task) => {
+    const node = {
+      data: {
+        id: task.id,
+        label: task.title,
+        state: task.state,
+        priority: task.priority || "medium",
+        due: dueLabelForTask(task),
+        duration: durationLabel(task.duration_minutes),
+      },
+      classes: `state-${String(task.state || "IDLE").toLowerCase()} priority-${task.priority || "medium"}`,
+    };
+    const position = graphPosition(task);
+    if (position) node.position = position;
+    return node;
+  });
   const edges = [];
   for (const task of visible) {
     for (const dependency of task.dependencies || []) {
@@ -619,15 +638,14 @@ function initGraph() {
       clearGraphConnectMode();
       return;
     }
-    graphState.selected = {
-      type: "edge",
-      source: graphState.selected.source,
-      target: graphState.selected.target,
-      kind: newKind,
-    };
+    graphState.selected = null;
     graphState.editingEdge = false;
     updateGraphEdgeOverlay();
     renderGraphDetail();
+  });
+
+  graphState.cy.on("dragfree", "node", (event) => {
+    saveGraphPosition(event.target.id(), event.target.position());
   });
 
   graphState.cy.on("pan zoom position render", updateGraphEdgeOverlay);
@@ -640,16 +658,27 @@ function renderGraph(tasks) {
     return;
   }
   initGraph();
+  const visible = visibleGraphTasks(tasks);
+  const hasSavedPositions = visible.some((task) => graphPosition(task));
+  const hasAllPositions = visible.every((task) => graphPosition(task));
   graphState.cy.elements().remove();
   graphState.cy.add(graphElements(tasks));
-  runGraphLayout(false);
+  if (!hasSavedPositions) {
+    runGraphLayout(false, true);
+  } else if (!hasAllPositions) {
+    placeMissingGraphNodes(visible);
+    saveVisibleGraphPositions();
+  } else if (!graphState.hasRendered) {
+    graphState.cy.fit(undefined, 28);
+  }
+  graphState.hasRendered = true;
   restoreGraphSelection();
   renderGraphDetail();
   updateGraphStatus();
   updateGraphEdgeOverlay();
 }
 
-function runGraphLayout(fit = true) {
+function runGraphLayout(fit = true, persist = false) {
   if (!graphState.cy) return;
   graphState.cy.layout({
     name: window.dagre ? "dagre" : "breadthfirst",
@@ -660,6 +689,56 @@ function runGraphLayout(fit = true) {
     fit,
     padding: 28,
   }).run();
+  if (persist) setTimeout(saveVisibleGraphPositions, 0);
+}
+
+function placeMissingGraphNodes(tasks) {
+  if (!graphState.cy) return;
+  const positioned = tasks
+    .map((task) => graphPosition(task))
+    .filter(Boolean);
+  const baseX = positioned.length ? Math.max(...positioned.map((position) => position.x)) + 240 : 0;
+  const baseY = positioned.length ? Math.min(...positioned.map((position) => position.y)) : 0;
+  let index = 0;
+  for (const task of tasks) {
+    if (graphPosition(task)) continue;
+    const node = graphState.cy.getElementById(task.id);
+    if (!node.length) continue;
+    node.position({ x: baseX, y: baseY + index * 96 });
+    index += 1;
+  }
+}
+
+function setLocalGraphPosition(taskId, position) {
+  const task = taskById(taskId);
+  if (!task) return;
+  task.graph_position = {
+    x: Math.round(position.x * 100) / 100,
+    y: Math.round(position.y * 100) / 100,
+  };
+}
+
+async function saveGraphPosition(taskId, position) {
+  const graphPosition = {
+    x: Math.round(position.x * 100) / 100,
+    y: Math.round(position.y * 100) / 100,
+  };
+  setLocalGraphPosition(taskId, graphPosition);
+  try {
+    await api(`api/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ graph_position: graphPosition }),
+    });
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+function saveVisibleGraphPositions() {
+  if (!graphState.cy) return;
+  graphState.cy.nodes().forEach((node) => {
+    saveGraphPosition(node.id(), node.position());
+  });
 }
 
 function restoreGraphSelection() {
@@ -1212,7 +1291,7 @@ elts.graphFit.addEventListener("click", () => {
 elts.graphLayout.addEventListener("click", () => {
   graphState.direction = graphState.direction === "LR" ? "TB" : "LR";
   elts.graphLayout.querySelector("span").textContent = `Layout ${graphState.direction}`;
-  runGraphLayout(true);
+  runGraphLayout(true, true);
 });
 
 elts.graphHideDone.addEventListener("change", () => {

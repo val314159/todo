@@ -28,6 +28,7 @@ Important task fields:
 - `priority`: app-level metadata, one of `low`, `medium`, `high`
 - `due_has_time`: app-level metadata for date-only vs date-time display
 - `duration_minutes`: app-level metadata
+- `graph_position`: app-level `{x, y}` hint used to keep graph nodes stable
 - `deleted`: app-level soft-delete flag
 - `depends_on`: incoming relations, used by the UI as blocked-by dependencies
 
@@ -82,10 +83,10 @@ uv run --env-file .env python create_todo_list.py
 ```
 
 There is no dedicated test suite in this repo right now. For focused Python
-changes, at least run a syntax check:
+changes, at least run a syntax check that does not write `.pyc` files:
 
 ```bash
-python -m py_compile todo_web.py create_todo_list.py utils.py
+python -c 'import ast, pathlib; [ast.parse(path.read_text(), filename=str(path)) for path in map(pathlib.Path, ["todo_web.py", "create_todo_list.py", "utils.py"])]'
 ```
 
 ## Boundaries
