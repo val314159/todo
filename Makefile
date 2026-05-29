@@ -2,6 +2,9 @@
 
 UV := uv --cache-dir .uv-caches
 
+serve: .venv
+	HOST=0 PORT=8181 $(UV) run --env-file .env python todo_web.py
+
 web: .venv
 	$(UV) run --env-file .env python todo_web.py
 
@@ -32,3 +35,7 @@ realclean: clean
 	rm -fr mtd-pgdata uv.lock models.py
 	find . -name .v\*        | xargs rm -fr
 	tree -I .git -I .kelvin -I old.src -I mtd -asF
+
+#xserve:
+#	HOST=0 PORT=8181 make
+#	$(UV) run --env-file .env $@
