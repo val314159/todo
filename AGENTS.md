@@ -97,3 +97,23 @@ python -c 'import ast, pathlib; [ast.parse(path.read_text(), filename=str(path))
   MemoriesDB directly.
 - Avoid broad cleanup targets or destructive commands when adding Makefile
   behavior.
+
+
+## MemoriesDB
+
+MemoriesDB lives at `../memoriesdb`.
+
+3. `../memoriesdb/docs/hub-protocol.md`
+6. `../memoriesdb/docs/process-readiness.md`
+
+- Pub/sub hub: protocol documented in `../memoriesdb/docs/hub-protocol.md`
+- Browser cookie auth and internal-agent auth: documented in `../memoriesdb/docs/auth-and-cookies.md`
+- Process readiness: ready files documented in `../memoriesdb/docs/process-readiness.md`
+
+Wait for the hub before opening a WebSocket:
+
+```python
+from pidwatcher import PidFileWatcher
+
+PidFileWatcher("hub.ready").wait()
+```
