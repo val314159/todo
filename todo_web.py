@@ -3,6 +3,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 import bottle
+from mtd.lib import task_store
 from mtd.lib.task_store import connect, create_task, get_task, list_tasks, normalize_state, update_task
 
 
@@ -101,6 +102,13 @@ def normalize_due_at(value):
     return due_at
 
 
+def payload_value(payload, *keys):
+    for key in keys:
+        if key in payload:
+            return payload.get(key)
+    return None
+
+
 def normalize_duration(value):
     if value in (None, ""):
         return None
@@ -151,6 +159,28 @@ def normalize_dependency_ids(value, task_id=None):
         seen.add(dependency_id)
         dependency_ids.append(dependency_id)
     return dependency_ids
+
+
+def normalize_dependency_relations(value, task_id=None):
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise bottle.HTTPError(400, "Dependencies must be a list.\n")
+    relations = []
+    seen = set()
+    for raw in value:
+        if isinstance(raw, dict):
+            dependency_id = str(raw.get("id") or raw.get("source_id") or raw.get("source") or "").strip()
+            kind = normalize_relation_kind(raw.get("kind"))
+        else:
+            dependency_id = str(raw or "").strip()
+            kind = "allows"
+        key = (dependency_id, kind)
+        if not dependency_id or dependency_id == task_id or key in seen:
+            continue
+        seen.add(key)
+        relations.append({"id": dependency_id, "kind": kind})
+    return relations
 
 
 def normalize_task_id(value, label="Task"):
@@ -232,27 +262,12 @@ def would_create_allows_cycle(con, source_id, target_id, skip=None):
     return path_exists(adjacency, target_id, source_id)
 
 
-def row_to_task(task):
-    priority = task.get("priority") if task.get("priority") in PRIORITIES else "medium"
-    state = task.get("state") or "IDLE"
-    return {
-        "id": task["id"],
-        "title": task.get("title") or task["id"],
-        "state": state,
-        "completed": state == "DONE",
-        "priority": priority,
-        "due_at": task.get("deadline"),
-        "due_has_time": bool(task.get("due_has_time")),
-        "duration_minutes": task.get("duration_minutes"),
-        "graph_position": graph_position_for_response(task.get("graph_position")),
-        "notes": task.get("notes") or "",
-        "created_at": task.get("created_at"),
-        "updated_at": task.get("updated_at"),
-        "dependencies": [
-            {"id": rel["id"], "title": rel["id"], "state": "UNKNOWN", "kind": rel.get("kind", "allows")}
-            for rel in task.get("depends_on", [])
-        ],
-    }
+def tasks_response(tasks):
+    return {"uuid": task_store.UUID, "tasks": tasks}
+
+
+def browser_pubsub_url():
+    return os.getenv("MTD_PUBSUB_BROWSER_URL") or "/ws"
 
 
 @app.error(400)
@@ -313,7 +328,18 @@ def list_tasks_route():
             t.get("title") or t["id"],
         ),
     )
-    return json_response({"tasks": [row_to_task(task) for task in tasks]})
+    return json_response(tasks_response(tasks))
+
+
+@app.get(route_path("api/pubsub-config"))
+@no_cache
+def pubsub_config():
+    return json_response({
+        "enabled": task_store.pubsub_enabled(),
+        "url": browser_pubsub_url(),
+        "channel": task_store.PUBSUB_CHANNEL,
+        "uuid": task_store.UUID,
+    })
 
 
 @app.post(route_path("api/tasks"))
@@ -323,9 +349,13 @@ def create_task_route():
     title = normalize_title(payload.get("title"))
     priority = normalize_priority(payload.get("priority"))
     notes = normalize_notes(payload.get("notes"))
-    due_at = normalize_due_at(payload.get("due_at"))
+    due_at = normalize_due_at(payload_value(payload, "deadline", "due_at"))
     duration = normalize_duration(payload.get("duration_minutes"))
-    dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"))
+    dependencies = (
+        normalize_dependency_relations(payload.get("depends_on"))
+        if "depends_on" in payload
+        else [{"id": dependency_id, "kind": "allows"} for dependency_id in normalize_dependency_ids(payload.get("dependency_ids"))]
+    )
 
     task_payload = {
         "title": title,
@@ -335,7 +365,7 @@ def create_task_route():
         "deleted": False,
         "due_has_time": bool(payload.get("due_has_time")) if due_at else False,
         "duration_minutes": duration,
-        "depends_on": [{"id": dependency_id, "kind": "allows"} for dependency_id in dependency_ids],
+        "depends_on": dependencies,
         "priority": priority,
         "source": "todo_web.py",
         "created_at": now_iso(),
@@ -348,7 +378,7 @@ def create_task_route():
             task = get_task(con, task_id)
         except sqlite3.IntegrityError as exc:
             raise bottle.HTTPError(400, f"Invalid dependency: {exc}\n")
-    return json_response({"task": row_to_task(task)}, status=201)
+    return json_response({"uuid": task_store.UUID, "task": task}, status=201)
 
 
 @app.patch(route_path("api/tasks/<task_id>"))
@@ -356,7 +386,8 @@ def create_task_route():
 def update_task_route(task_id):
     payload = require_json()
     update = {"id": task_id}
-    dependency_ids = None
+    dependencies = None
+    preserve_dependency_kinds = False
 
     if "title" in payload:
         update["title:replace"] = normalize_title(payload.get("title"))
@@ -364,16 +395,22 @@ def update_task_route(task_id):
         update["priority:replace"] = normalize_priority(payload.get("priority"))
     if "notes" in payload:
         update["notes:replace"] = normalize_notes(payload.get("notes"))
-    if "due_at" in payload:
-        due_at = normalize_due_at(payload.get("due_at"))
+    if "deadline" in payload or "due_at" in payload:
+        due_at = normalize_due_at(payload_value(payload, "deadline", "due_at"))
         update["deadline:replace"] = due_at
         update["due_has_time:replace"] = bool(payload.get("due_has_time")) if due_at else False
     if "duration_minutes" in payload:
         update["duration_minutes:replace"] = normalize_duration(payload.get("duration_minutes"))
     if "graph_position" in payload:
         update["graph_position:replace"] = normalize_graph_position(payload.get("graph_position"))
+    if "depends_on" in payload:
+        dependencies = normalize_dependency_relations(payload.get("depends_on"), task_id=task_id)
     if "dependency_ids" in payload:
-        dependency_ids = normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
+        dependencies = [
+            {"id": dependency_id, "kind": "allows"}
+            for dependency_id in normalize_dependency_ids(payload.get("dependency_ids"), task_id=task_id)
+        ]
+        preserve_dependency_kinds = True
     if "completed" in payload:
         update["state:replace"] = "DONE" if bool(payload.get("completed")) else "IDLE"
     if "state" in payload:
@@ -385,16 +422,28 @@ def update_task_route(task_id):
     update["updated_at:replace"] = now_iso()
     with connect() as con:
         try:
-            if dependency_ids is not None:
+            if dependencies is not None:
                 current = active_task(con, task_id)
-                current_kinds = {
-                    rel["id"]: rel.get("kind") or "allows"
-                    for rel in relation_payloads(current)
+                current_relations = relation_payloads(current)
+                if preserve_dependency_kinds:
+                    current_kinds = {
+                        rel["id"]: rel.get("kind") or "allows"
+                        for rel in current_relations
+                    }
+                    dependencies = [
+                        {"id": rel["id"], "kind": current_kinds.get(rel["id"], "allows")}
+                        for rel in dependencies
+                    ]
+                skip = {
+                    (rel["id"], rel.get("kind") or "allows", task_id)
+                    for rel in current_relations
                 }
-                update["depends_on:replace"] = [
-                    {"id": dependency_id, "kind": current_kinds.get(dependency_id, "allows")}
-                    for dependency_id in dependency_ids
-                ]
+                for rel in dependencies:
+                    source_id = rel["id"]
+                    kind = rel.get("kind") or "allows"
+                    if kind == "allows" and would_create_allows_cycle(con, source_id, task_id, skip=skip):
+                        raise bottle.HTTPError(400, "Relation would create a cycle.\n")
+                update["depends_on:replace"] = dependencies
             update_task(con, update)
             task = get_task(con, task_id)
         except sqlite3.IntegrityError as exc:
@@ -404,7 +453,7 @@ def update_task_route(task_id):
                 raise bottle.HTTPError(404, "Task not found.\n")
             raise bottle.HTTPError(400, f"{exc}\n")
 
-    return json_response({"task": row_to_task(task)})
+    return json_response({"uuid": task_store.UUID, "task": task})
 
 
 @app.post(route_path("api/relations"))
@@ -433,9 +482,7 @@ def create_relation():
         except sqlite3.IntegrityError as exc:
             raise bottle.HTTPError(400, f"Invalid relation: {exc}\n")
 
-        return json_response({
-            "tasks": [row_to_task(task) for task in visible_tasks(con)]
-        }, status=201)
+        return json_response(tasks_response(visible_tasks(con)), status=201)
 
 
 @app.patch(route_path("api/relations"))
@@ -472,9 +519,7 @@ def update_relation():
         except sqlite3.IntegrityError as exc:
             raise bottle.HTTPError(400, f"Invalid relation: {exc}\n")
 
-        return json_response({
-            "tasks": [row_to_task(task) for task in visible_tasks(con)]
-        })
+        return json_response(tasks_response(visible_tasks(con)))
 
 
 @app.delete(route_path("api/relations"))
@@ -494,9 +539,7 @@ def delete_relation():
         if len(relations) == len(relation_payloads(target)):
             raise bottle.HTTPError(404, "Relation not found.\n")
         replace_incoming_relations(con, target_id, relations)
-        return json_response({
-            "tasks": [row_to_task(task) for task in visible_tasks(con)]
-        })
+        return json_response(tasks_response(visible_tasks(con)))
 
 
 @app.delete(route_path("api/tasks/<task_id>"))
@@ -510,11 +553,12 @@ def delete_task(task_id):
                 "deleted_at:replace": now_iso(),
                 "updated_at:replace": now_iso(),
             })
+            task = get_task(con, task_id)
         except ValueError as exc:
             if str(exc).startswith("task not found"):
                 raise bottle.HTTPError(404, "Task not found.\n")
             raise bottle.HTTPError(400, f"{exc}\n")
-    return json_response({"deleted": task_id})
+    return json_response({"uuid": task_store.UUID, "deleted": task_id, "task": task})
 
 
 @app.post(route_path("api/tasks/clear-completed"))

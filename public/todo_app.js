@@ -6,6 +6,16 @@ const state = {
   query: "",
   view: "tasks",
   selectedTaskId: null,
+  uuid: null,
+  renderQueued: false,
+  pubsub: {
+    config: null,
+    socket: null,
+    reconnectTimer: null,
+    reconnectDelay: 1000,
+    manuallyClosed: false,
+    connectedOnce: false,
+  },
 };
 
 const elts = {
@@ -105,6 +115,51 @@ const graphNodeColors = {
   DONE: { background: "#f4f4f5", border: "#18181b" },
 };
 
+function normalizeMtdTask(task) {
+  if (!task || typeof task !== "object" || !task.id) return null;
+  return {
+    ...task,
+    depends_on: Array.isArray(task.depends_on) ? task.depends_on : [],
+    dependants: Array.isArray(task.dependants) ? task.dependants : [],
+  };
+}
+
+function taskTitle(task) {
+  return task?.title || task?.id || "";
+}
+
+function taskNotes(task) {
+  return task?.notes || "";
+}
+
+function taskState(task) {
+  return task?.state || "IDLE";
+}
+
+function taskPriority(task) {
+  return priorityRank[task?.priority] === undefined ? "medium" : task.priority;
+}
+
+function taskCompleted(task) {
+  return taskState(task) === "DONE";
+}
+
+function taskDueAt(task) {
+  return task?.deadline || null;
+}
+
+function taskDueHasTime(task) {
+  return Boolean(task?.due_has_time);
+}
+
+function taskDependencies(task) {
+  return Array.isArray(task?.depends_on) ? task.depends_on : [];
+}
+
+function taskDeleted(task) {
+  return Boolean(task?.deleted);
+}
+
 function showError(message) {
   elts.error.textContent = message;
   elts.error.hidden = false;
@@ -120,7 +175,15 @@ async function api(path, options = {}) {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
-  const data = await response.json().catch(() => ({}));
+  const text = await response.text();
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (error) {
+      data = { error: text.trim() };
+    }
+  }
   if (!response.ok) {
     throw new Error(data.error || `Request failed with ${response.status}`);
   }
@@ -131,11 +194,187 @@ async function loadTasks() {
   clearError();
   try {
     const data = await api("api/tasks");
-    state.tasks = data.tasks || [];
+    if (data.uuid) state.uuid = data.uuid;
+    replaceTaskList(data.tasks || []);
     renderDependencyChecklist();
     render();
   } catch (error) {
     showError(error.message);
+  }
+}
+
+function replaceTaskList(tasks) {
+  state.tasks = tasks
+    .map(normalizeMtdTask)
+    .filter((task) => task && !taskDeleted(task));
+}
+
+function upsertTask(task) {
+  const normalized = normalizeMtdTask(task);
+  if (!normalized) return null;
+  if (taskDeleted(normalized)) {
+    removeTask(normalized.id);
+    return normalized;
+  }
+  const index = state.tasks.findIndex((item) => item.id === normalized.id);
+  if (index === -1) state.tasks.push(normalized);
+  else state.tasks[index] = normalized;
+  return normalized;
+}
+
+function removeTask(taskId) {
+  state.tasks = state.tasks.filter((task) => task.id !== taskId);
+  if (state.selectedTaskId === taskId) state.selectedTaskId = null;
+  if (graphState.selected?.type === "node" && graphState.selected.id === taskId) {
+    graphState.selected = null;
+  }
+  if (
+    graphState.selected?.type === "edge"
+    && (graphState.selected.source === taskId || graphState.selected.target === taskId)
+  ) {
+    graphState.selected = null;
+  }
+}
+
+function applyTaskPayload(data) {
+  if (data?.uuid) state.uuid = data.uuid;
+  if (data?.task) upsertTask(data.task);
+}
+
+function scheduleRender() {
+  if (state.renderQueued) return;
+  state.renderQueued = true;
+  requestAnimationFrame(() => {
+    state.renderQueued = false;
+    renderDependencyChecklist();
+    render();
+  });
+}
+
+function applyRemoteTask(rawTask) {
+  const task = normalizeMtdTask(rawTask);
+  if (!task) return;
+  const taskId = task.id;
+  const editingForm = elts.editingId.value === taskId;
+  const editingGraphNode = graphState.editingNode
+    && graphState.selected?.type === "node"
+    && graphState.selected.id === taskId;
+  const editingGraphEdge = graphState.editingEdge
+    && graphState.selected?.type === "edge"
+    && (graphState.selected.source === taskId || graphState.selected.target === taskId);
+
+  upsertTask(task);
+
+  if (editingForm) {
+    if (taskDeleted(task)) {
+      resetForm();
+      showError("Task deleted elsewhere.");
+    } else {
+      editTask(taskById(taskId) || task);
+      showError("Task updated elsewhere. Showing latest version.");
+    }
+  }
+
+  if (editingGraphNode) {
+    cancelGraphNodeEdit();
+    showError(taskDeleted(task) ? "Task deleted elsewhere." : "Task updated elsewhere. Showing latest version.");
+  }
+
+  if (editingGraphEdge) {
+    cancelGraphEdgeEdit();
+    showError("Task relation updated elsewhere. Showing latest version.");
+  }
+
+  scheduleRender();
+}
+
+function pubsubSocketUrl(config) {
+  const rawUrl = config.url || "/ws";
+  const url = new URL(rawUrl, window.location.href);
+  if (url.protocol === "http:") url.protocol = "ws:";
+  if (url.protocol === "https:") url.protocol = "wss:";
+  if (config.channel && !url.searchParams.has("c")) {
+    url.searchParams.append("c", config.channel);
+  }
+  return url.toString();
+}
+
+function handlePubsubMessage(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch (error) {
+    console.warn("Ignoring non-JSON pub/sub message", raw);
+    return;
+  }
+
+  const { method, params = {} } = msg;
+  if (method === "initialize") return;
+  if (method !== "pub") return;
+  if (params.content !== "mtd.event") return;
+  if (state.pubsub.config?.channel && params.channel !== state.pubsub.config.channel) return;
+  if (state.uuid && params.uuid && params.uuid !== state.uuid) return;
+  if (!params.task) return;
+  applyRemoteTask(params.task);
+}
+
+function schedulePubsubReconnect() {
+  const pubsub = state.pubsub;
+  if (pubsub.manuallyClosed || pubsub.reconnectTimer || !pubsub.config?.enabled) return;
+  pubsub.reconnectTimer = setTimeout(() => {
+    pubsub.reconnectTimer = null;
+    connectPubsub(pubsub.config);
+  }, pubsub.reconnectDelay);
+  pubsub.reconnectDelay = Math.min(pubsub.reconnectDelay * 2, 15000);
+}
+
+function connectPubsub(config) {
+  if (!config?.enabled || !window.WebSocket) return;
+  state.pubsub.config = config;
+  state.pubsub.manuallyClosed = false;
+
+  if (state.pubsub.socket && state.pubsub.socket.readyState < 2) {
+    state.pubsub.manuallyClosed = true;
+    state.pubsub.socket.close();
+    state.pubsub.manuallyClosed = false;
+  }
+
+  const socket = new WebSocket(pubsubSocketUrl(config));
+  state.pubsub.socket = socket;
+
+  socket.addEventListener("open", () => {
+    state.pubsub.reconnectDelay = 1000;
+    if (state.pubsub.connectedOnce) loadTasks();
+    state.pubsub.connectedOnce = true;
+  });
+
+  socket.addEventListener("message", (event) => {
+    handlePubsubMessage(event.data);
+  });
+
+  socket.addEventListener("close", (event) => {
+    if (state.pubsub.socket !== socket) return;
+    state.pubsub.socket = null;
+    if (event.code === 1008 || event.reason === "auth_failed") {
+      console.warn("Pub/sub authentication failed.");
+      return;
+    }
+    schedulePubsubReconnect();
+  });
+
+  socket.addEventListener("error", () => {
+    if (socket.readyState < 2) socket.close();
+  });
+}
+
+async function initPubsub() {
+  try {
+    const config = await api("api/pubsub-config");
+    if (config.uuid) state.uuid = config.uuid;
+    state.pubsub.config = config;
+    if (config.enabled) connectPubsub(config);
+  } catch (error) {
+    console.warn("Pub/sub disabled:", error);
   }
 }
 
@@ -179,10 +418,11 @@ function dueLabel(value) {
 }
 
 function dueLabelForTask(task) {
-  if (!task.due_at) return "No due date";
-  const date = new Date(task.due_at);
-  if (Number.isNaN(date.getTime())) return task.due_at;
-  if (!task.due_has_time) return dueLabel(task.due_at);
+  const dueAt = taskDueAt(task);
+  if (!dueAt) return "No due date";
+  const date = new Date(dueAt);
+  if (Number.isNaN(date.getTime())) return dueAt;
+  if (!taskDueHasTime(task)) return dueLabel(dueAt);
   return date.toLocaleString([], {
     month: "short",
     day: "numeric",
@@ -192,8 +432,9 @@ function dueLabelForTask(task) {
 }
 
 function dueClass(task) {
-  if (task.completed || !task.due_at) return "text-zinc-500";
-  const time = new Date(task.due_at).getTime();
+  const dueAt = taskDueAt(task);
+  if (taskCompleted(task) || !dueAt) return "text-zinc-500";
+  const time = new Date(dueAt).getTime();
   if (Number.isNaN(time)) return "text-zinc-500";
   return time < Date.now() ? "text-red-700" : "text-zinc-500";
 }
@@ -209,9 +450,10 @@ function durationLabel(minutes) {
 }
 
 function titleClass(task) {
-  if (task.state === "DONE") return "font-normal text-zinc-500 line-through";
-  if (task.state === "RUNNING" || task.state === "ERROR") return "font-bold text-zinc-950";
-  if (task.state === "AWAITING" || task.state === "READY") return "font-normal text-zinc-700";
+  const stateValue = taskState(task);
+  if (stateValue === "DONE") return "font-normal text-zinc-500 line-through";
+  if (stateValue === "RUNNING" || stateValue === "ERROR") return "font-bold text-zinc-950";
+  if (stateValue === "AWAITING" || stateValue === "READY") return "font-normal text-zinc-700";
   return "font-normal text-zinc-950";
 }
 
@@ -222,36 +464,39 @@ function nextState(value) {
 }
 
 function matchesTask(task) {
-  if (state.filter === "active" && task.completed) return false;
-  if (state.filter === "completed" && !task.completed) return false;
-  if (state.priority !== "all" && task.priority !== state.priority) return false;
+  if (state.filter === "active" && taskCompleted(task)) return false;
+  if (state.filter === "completed" && !taskCompleted(task)) return false;
+  if (state.priority !== "all" && taskPriority(task) !== state.priority) return false;
   const query = state.query.trim().toLowerCase();
   if (!query) return true;
-  const dependencies = (task.dependencies || [])
-    .map((dependency) => `${dependency.title} ${dependency.state}`)
+  const dependencies = taskDependencies(task)
+    .map((dependency) => {
+      const related = taskById(dependency.id);
+      return related ? `${taskTitle(related)} ${taskState(related)}` : dependency.id;
+    })
     .join(" ");
-  return `${task.title} ${task.notes || ""} ${durationLabel(task.duration_minutes)} ${dependencies}`.toLowerCase().includes(query);
+  return `${taskTitle(task)} ${taskNotes(task)} ${durationLabel(task.duration_minutes)} ${dependencies}`.toLowerCase().includes(query);
 }
 
 function sortTasks(tasks) {
   return [...tasks].sort((a, b) => {
     if (state.sort === "priority") {
-      return (priorityRank[a.priority] ?? 9) - (priorityRank[b.priority] ?? 9)
-        || String(a.title).localeCompare(String(b.title));
+      return (priorityRank[taskPriority(a)] ?? 9) - (priorityRank[taskPriority(b)] ?? 9)
+        || String(taskTitle(a)).localeCompare(String(taskTitle(b)));
     }
     if (state.sort === "created") {
       return String(b.created_at || "").localeCompare(String(a.created_at || ""));
     }
     if (state.sort === "title") {
-      return String(a.title).localeCompare(String(b.title));
+      return String(taskTitle(a)).localeCompare(String(taskTitle(b)));
     }
-    return String(a.due_at || "9999").localeCompare(String(b.due_at || "9999"))
-      || (priorityRank[a.priority] ?? 9) - (priorityRank[b.priority] ?? 9);
+    return String(taskDueAt(a) || "9999").localeCompare(String(taskDueAt(b) || "9999"))
+      || (priorityRank[taskPriority(a)] ?? 9) - (priorityRank[taskPriority(b)] ?? 9);
   });
 }
 
 function renderCounts() {
-  const done = state.tasks.filter((task) => task.completed).length;
+  const done = state.tasks.filter(taskCompleted).length;
   const active = state.tasks.length - done;
   elts.allCount.textContent = state.tasks.length;
   elts.activeCount.textContent = active;
@@ -273,19 +518,19 @@ function renderTabs() {
 }
 
 function taskRow(task) {
-  const checked = task.completed ? "checked" : "";
-  const priority = escapeHtml(task.priority || "medium");
+  const checked = taskCompleted(task) ? "checked" : "";
+  const priority = escapeHtml(taskPriority(task));
   const duration = durationLabel(task.duration_minutes);
   const durationChip = duration ? `<span class="text-zinc-500">${escapeHtml(duration)}</span>` : "";
-  const notes = task.notes ? `<p class="mt-2 whitespace-pre-wrap break-words text-sm text-zinc-600">${escapeHtml(task.notes)}</p>` : "";
-  const dependencies = task.dependencies || [];
+  const notes = taskNotes(task) ? `<p class="mt-2 whitespace-pre-wrap break-words text-sm text-zinc-600">${escapeHtml(taskNotes(task))}</p>` : "";
+  const dependencies = taskDependencies(task);
   const dependencyLine = dependencies.length ? `
     <p class="mt-2 text-xs text-zinc-500">
       blocked by ${dependencies.map((dependency) => {
         const related = taskById(dependency.id);
         const label = related
-          ? `${related.title} (${related.state})`
-          : `${dependency.title || dependency.id} (${dependency.state || "UNKNOWN"})`;
+          ? `${taskTitle(related)} (${taskState(related)})`
+          : `${dependency.id} (UNKNOWN)`;
         return `<span class="mr-2 whitespace-nowrap">${escapeHtml(label)}</span>`;
       }).join("")}
     </p>
@@ -297,12 +542,12 @@ function taskRow(task) {
         <div class="min-w-0 flex-1">
           <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
             <div class="min-w-0">
-              <h3 class="break-words text-base ${titleClass(task)}">${escapeHtml(task.title)}</h3>
+              <h3 class="break-words text-base ${titleClass(task)}">${escapeHtml(taskTitle(task))}</h3>
               <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" title="Cycle task state" class="task-state inline-flex h-6 items-center rounded-md border px-2 font-semibold ${stateClass[task.state] || stateClass.IDLE}">
-                  ${escapeHtml(task.state)}
+                <button type="button" title="Cycle task state" class="task-state inline-flex h-6 items-center rounded-md border px-2 font-semibold ${stateClass[taskState(task)] || stateClass.IDLE}">
+                  ${escapeHtml(taskState(task))}
                 </button>
-                <span class="inline-flex h-6 items-center rounded-md border px-2 font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${priority}</span>
+                <span class="inline-flex h-6 items-center rounded-md border px-2 font-semibold ${priorityClass[taskPriority(task)] || priorityClass.medium}">${priority}</span>
                 <span class="${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
                 ${durationChip}
               </div>
@@ -333,7 +578,7 @@ function render() {
   const hasVisibleTasks = visible.length > 0;
   setPanelVisible(elts.empty, !hasAnyTasks);
   setPanelVisible(elts.noMatch, hasAnyTasks && !hasVisibleTasks);
-  const active = state.tasks.filter((task) => !task.completed).length;
+  const active = state.tasks.filter((task) => !taskCompleted(task)).length;
   elts.summary.textContent = `${visible.length} shown, ${active} active`;
   elts.viewMetric.textContent = state.view === "tasks"
     ? `${visible.length} shown`
@@ -359,15 +604,16 @@ function renderSummary(tasks) {
   const todayKey = dateToInput(now);
 
   for (const task of sortTasks(tasks)) {
-    if (task.completed) {
+    const dueAt = taskDueAt(task);
+    if (taskCompleted(task)) {
       groups.done.push(task);
       continue;
     }
-    if (!task.due_at) {
+    if (!dueAt) {
       groups.noDate.push(task);
       continue;
     }
-    const due = new Date(task.due_at);
+    const due = new Date(dueAt);
     if (Number.isNaN(due.getTime())) {
       groups.noDate.push(task);
       continue;
@@ -400,14 +646,14 @@ function renderSummaryGroup(list, tasks, emptyText) {
 }
 
 function summaryRow(task) {
-  const dependencies = task.dependencies || [];
+  const dependencies = taskDependencies(task);
   const blockers = dependencies.filter((dependency) => {
     const related = taskById(dependency.id);
-    return related && related.state !== "DONE";
+    return related && !taskCompleted(related);
   }).length;
   const readinessChip = blockers
     ? `<span class="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">Blocked ${blockers}</span>`
-    : dependencies.length && !task.completed
+    : dependencies.length && !taskCompleted(task)
       ? `<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">Ready</span>`
     : "";
   const duration = durationLabel(task.duration_minutes);
@@ -416,9 +662,9 @@ function summaryRow(task) {
   return `
     <li class="summary-row group rounded-md border px-3 py-2 shadow-sm transition hover:-translate-y-0.5 hover:border-zinc-300 hover:shadow-md ${selected ? "border-zinc-950 bg-zinc-950 text-white" : "border-zinc-200 bg-white/90"}" data-id="${escapeHtml(task.id)}">
       <label class="flex cursor-pointer items-start gap-2">
-        <input type="checkbox" title="Mark done" class="summary-toggle mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-950 focus:ring-zinc-900" ${task.completed ? "checked" : ""}>
+        <input type="checkbox" title="Mark done" class="summary-toggle mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-950 focus:ring-zinc-900" ${taskCompleted(task) ? "checked" : ""}>
         <span class="min-w-0 flex-1">
-          <span class="block truncate text-sm font-semibold ${selected ? "text-white" : task.completed ? "text-zinc-500 line-through" : "text-zinc-950"}">${escapeHtml(task.title)}</span>
+          <span class="block truncate text-sm font-semibold ${selected ? "text-white" : taskCompleted(task) ? "text-zinc-500 line-through" : "text-zinc-950"}">${escapeHtml(taskTitle(task))}</span>
           <span class="mt-1 flex flex-wrap items-center gap-2 text-xs">
             <span class="${selected ? "text-zinc-200" : dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
             ${durationChip}
@@ -440,12 +686,12 @@ function renderSummaryDetail() {
     `;
     return;
   }
-  const blockers = task.dependencies || [];
+  const blockers = taskDependencies(task);
   const blockerLine = blockers.length
     ? blockers.map((dependency) => {
         const related = taskById(dependency.id);
         return related
-          ? `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(related.title)} (${escapeHtml(related.state)})</span>`
+          ? `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(taskTitle(related))} (${escapeHtml(taskState(related))})</span>`
           : `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(dependency.id)}</span>`;
       }).join("")
     : `<span class="text-sm text-zinc-500">No blockers.</span>`;
@@ -454,13 +700,13 @@ function renderSummaryDetail() {
     <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[task.state] || stateClass.IDLE}">${escapeHtml(task.state)}</span>
-          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${escapeHtml(task.priority || "medium")}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[taskState(task)] || stateClass.IDLE}">${escapeHtml(taskState(task))}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[taskPriority(task)] || priorityClass.medium}">${escapeHtml(taskPriority(task))}</span>
           <span class="text-sm ${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
           ${duration ? `<span class="text-sm text-zinc-500">${escapeHtml(duration)}</span>` : ""}
         </div>
-        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(task.title)}</h2>
-        ${task.notes ? `<p class="mt-3 whitespace-pre-wrap text-sm leading-6 text-zinc-700">${escapeHtml(task.notes)}</p>` : `<p class="mt-3 text-sm text-zinc-500">No notes.</p>`}
+        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(taskTitle(task))}</h2>
+        ${taskNotes(task) ? `<p class="mt-3 whitespace-pre-wrap text-sm leading-6 text-zinc-700">${escapeHtml(taskNotes(task))}</p>` : `<p class="mt-3 text-sm text-zinc-500">No notes.</p>`}
         <div class="mt-4">
           <h3 class="text-xs font-bold uppercase tracking-wide text-zinc-500">Blocked by</h3>
           <div class="mt-2 flex flex-wrap gap-2">${blockerLine}</div>
@@ -472,8 +718,8 @@ function renderSummaryDetail() {
           <span>Edit</span>
         </button>
         <button type="button" class="summary-complete inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
-          <i data-lucide="${task.completed ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
-          <span>${task.completed ? "Reopen" : "Done"}</span>
+          <i data-lucide="${taskCompleted(task) ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
+          <span>${taskCompleted(task) ? "Reopen" : "Done"}</span>
         </button>
       </div>
     </div>
@@ -485,7 +731,7 @@ function edgeId(sourceId, kind, targetId) {
 }
 
 function visibleGraphTasks(tasks) {
-  return graphState.hideDone ? tasks.filter((task) => !task.completed) : tasks;
+  return graphState.hideDone ? tasks.filter((task) => !taskCompleted(task)) : tasks;
 }
 
 function graphPosition(task) {
@@ -504,13 +750,13 @@ function graphElements(tasks) {
     const node = {
       data: {
         id: task.id,
-        label: task.title,
-        state: task.state,
-        priority: task.priority || "medium",
+        label: taskTitle(task),
+        state: taskState(task),
+        priority: taskPriority(task),
         due: dueLabelForTask(task),
         duration: durationLabel(task.duration_minutes),
       },
-      classes: `state-${String(task.state || "IDLE").toLowerCase()} priority-${task.priority || "medium"}`,
+      classes: `state-${String(taskState(task)).toLowerCase()} priority-${taskPriority(task)}`,
     };
     const position = graphPosition(task);
     if (position) node.position = position;
@@ -518,7 +764,7 @@ function graphElements(tasks) {
   });
   const edges = [];
   for (const task of visible) {
-    for (const dependency of task.dependencies || []) {
+    for (const dependency of taskDependencies(task)) {
       if (!visibleIds.has(dependency.id)) continue;
       const kind = dependency.kind || "allows";
       edges.push({
@@ -822,7 +1068,7 @@ function startGraphNodeEdit(node) {
   graphState.selected = { type: "node", id: node.id() };
   graphState.editingNode = true;
   graphState.focusNodeOverlay = true;
-  elts.graphNodeOverlay.value = task.title || "";
+  elts.graphNodeOverlay.value = taskTitle(task);
   updateGraphOverlays();
   renderGraphDetail();
 }
@@ -845,7 +1091,7 @@ function updateGraphNodeOverlay() {
 
   const box = node.renderedBoundingBox({ includeLabels: false });
   const task = taskById(node.id());
-  const colors = graphNodeColors[task?.state || "IDLE"] || graphNodeColors.IDLE;
+  const colors = graphNodeColors[taskState(task)] || graphNodeColors.IDLE;
   elts.graphNodeOverlay.style.left = `${box.x1}px`;
   elts.graphNodeOverlay.style.top = `${box.y1}px`;
   elts.graphNodeOverlay.style.width = `${Math.max(132, box.w)}px`;
@@ -880,8 +1126,7 @@ async function saveSelectedGraphNodeTitle(input = null) {
       method: "PATCH",
       body: JSON.stringify({ title }),
     });
-    const index = state.tasks.findIndex((task) => task.id === taskId);
-    if (index !== -1 && data.task) state.tasks[index] = data.task;
+    applyTaskPayload(data);
     graphState.selected = { type: "node", id: taskId };
     renderDependencyChecklist();
     render();
@@ -1061,10 +1306,12 @@ async function deleteSelectedGraphElement() {
     }
 
     if (selected.type === "node") {
-      await api(`api/tasks/${encodeURIComponent(selected.id)}`, { method: "DELETE" });
+      const data = await api(`api/tasks/${encodeURIComponent(selected.id)}`, { method: "DELETE" });
+      applyTaskPayload(data);
       if (elts.editingId.value === selected.id) resetForm();
       graphState.selected = null;
-      await loadTasks();
+      renderDependencyChecklist();
+      render();
     }
   } catch (error) {
     showError(error.message);
@@ -1127,14 +1374,15 @@ async function handleGraphConnectTap(taskId) {
 
 function applyTaskListPayload(data) {
   if (!Array.isArray(data.tasks)) return;
-  state.tasks = data.tasks;
+  if (data.uuid) state.uuid = data.uuid;
+  replaceTaskList(data.tasks);
   renderDependencyChecklist();
 }
 
 function outgoingRelations(taskId) {
   const relations = [];
   for (const task of state.tasks) {
-    for (const dependency of task.dependencies || []) {
+    for (const dependency of taskDependencies(task)) {
       if (dependency.id === taskId) {
         relations.push({ target: task, kind: dependency.kind || "allows" });
       }
@@ -1168,26 +1416,26 @@ function renderGraphNodeDetail() {
     renderGraphDetail();
     return;
   }
-  const incoming = task.dependencies || [];
+  const incoming = taskDependencies(task);
   const outgoing = outgoingRelations(task.id);
   const incomingHtml = incoming.length
     ? incoming.map((rel) => {
         const related = taskById(rel.id);
-        return `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(related ? related.title : rel.id)} ${escapeHtml(rel.kind || "allows")} this</span>`;
+        return `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">${escapeHtml(related ? taskTitle(related) : rel.id)} ${escapeHtml(rel.kind || "allows")} this</span>`;
       }).join("")
     : `<span class="text-sm text-zinc-500">No incoming arrows.</span>`;
   const outgoingHtml = outgoing.length
-    ? outgoing.map((rel) => `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">allows ${escapeHtml(rel.target.title)}</span>`).join("")
+    ? outgoing.map((rel) => `<span class="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-700">allows ${escapeHtml(taskTitle(rel.target))}</span>`).join("")
     : `<span class="text-sm text-zinc-500">No outgoing arrows.</span>`;
   elts.graphDetail.innerHTML = `
     <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[task.state] || stateClass.IDLE}">${escapeHtml(task.state)}</span>
-          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[task.priority] || priorityClass.medium}">${escapeHtml(task.priority || "medium")}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${stateClass[taskState(task)] || stateClass.IDLE}">${escapeHtml(taskState(task))}</span>
+          <span class="inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold ${priorityClass[taskPriority(task)] || priorityClass.medium}">${escapeHtml(taskPriority(task))}</span>
           <span class="text-sm ${dueClass(task)}">${escapeHtml(dueLabelForTask(task))}</span>
         </div>
-        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(task.title)}</h2>
+        <h2 class="mt-2 break-words text-xl font-semibold text-zinc-950">${escapeHtml(taskTitle(task))}</h2>
         <div class="mt-4 grid gap-3 md:grid-cols-2">
           <div>
             <h3 class="text-xs font-bold uppercase tracking-wide text-zinc-500">Blocked by</h3>
@@ -1205,8 +1453,8 @@ function renderGraphNodeDetail() {
           <span>Edit</span>
         </button>
         <button type="button" class="graph-complete-task inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-950 px-3 text-sm font-semibold text-white hover:bg-zinc-800">
-          <i data-lucide="${task.completed ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
-          <span>${task.completed ? "Reopen" : "Done"}</span>
+          <i data-lucide="${taskCompleted(task) ? "rotate-ccw" : "check"}" class="h-4 w-4"></i>
+          <span>${taskCompleted(task) ? "Reopen" : "Done"}</span>
         </button>
       </div>
     </div>
@@ -1225,11 +1473,11 @@ function renderGraphEdgeDetail() {
     <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2 text-lg font-semibold text-zinc-950">
-          <span class="truncate">${escapeHtml(source.title)}</span>
+          <span class="truncate">${escapeHtml(taskTitle(source))}</span>
           <span class="text-zinc-400">-></span>
           <input id="graphEdgeKindInput" value="${escapeHtml(graphState.selected.kind)}" class="h-9 w-36 rounded-md border border-zinc-300 bg-zinc-50 px-2 text-center text-sm font-bold text-zinc-950 outline-none focus:border-zinc-900 focus:ring-2 focus:ring-zinc-200">
           <span class="text-zinc-400">-></span>
-          <span class="truncate">${escapeHtml(target.title)}</span>
+          <span class="truncate">${escapeHtml(taskTitle(target))}</span>
         </div>
         <p class="mt-1 text-xs text-zinc-500">Press Enter to save the arrow kind.</p>
       </div>
@@ -1279,6 +1527,17 @@ function selectedDependencyIds() {
   return [...formState.dependencyIds];
 }
 
+function selectedDependencyRelations() {
+  const current = taskById(elts.editingId.value);
+  const currentKinds = new Map(
+    taskDependencies(current).map((dependency) => [dependency.id, dependency.kind || "allows"]),
+  );
+  return selectedDependencyIds().map((id) => ({
+    id,
+    kind: currentKinds.get(id) || "allows",
+  }));
+}
+
 function setSelectedDependencyIds(selectedIds = []) {
   formState.dependencyIds = new Set(selectedIds);
 }
@@ -1290,7 +1549,7 @@ function renderDependencyChecklist() {
     .filter((task) => task.id !== editingId)
     .filter((task) => {
       if (!query) return true;
-      return `${task.title} ${task.state} ${dueLabelForTask(task)}`.toLowerCase().includes(query);
+      return `${taskTitle(task)} ${taskState(task)} ${dueLabelForTask(task)}`.toLowerCase().includes(query);
     });
 
   if (!state.tasks.some((task) => task.id !== editingId)) {
@@ -1306,14 +1565,14 @@ function renderDependencyChecklist() {
   elts.dependencyList.innerHTML = candidates
     .map((task) => {
       const checked = formState.dependencyIds.has(task.id) ? "checked" : "";
-      const due = task.due_at ? `<span class="text-zinc-500">${escapeHtml(dueLabelForTask(task))}</span>` : "";
+      const due = taskDueAt(task) ? `<span class="text-zinc-500">${escapeHtml(dueLabelForTask(task))}</span>` : "";
       return `
         <label class="flex cursor-pointer items-start gap-2 border-b border-zinc-100 px-3 py-2 last:border-b-0 hover:bg-zinc-50">
           <input type="checkbox" class="dependency-toggle mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-950 focus:ring-zinc-900" value="${escapeHtml(task.id)}" ${checked}>
           <span class="min-w-0 flex-1">
-            <span class="block truncate text-sm text-zinc-900">${escapeHtml(task.title)}</span>
+            <span class="block truncate text-sm text-zinc-900">${escapeHtml(taskTitle(task))}</span>
             <span class="mt-0.5 flex flex-wrap gap-2 text-xs text-zinc-500">
-              <span>${escapeHtml(task.state)}</span>
+              <span>${escapeHtml(taskState(task))}</span>
               ${due}
             </span>
           </span>
@@ -1338,10 +1597,10 @@ function formPayload() {
   return {
     title: elts.title.value.trim(),
     priority: elts.priority.value,
-    due_at: dueAt,
+    deadline: dueAt,
     due_has_time: hasDueTime,
     duration_minutes: Number.isFinite(duration) && duration > 0 ? duration : null,
-    dependency_ids: selectedDependencyIds(),
+    depends_on: selectedDependencyRelations(),
     notes: elts.notes.value.trim(),
   };
 }
@@ -1362,16 +1621,16 @@ function resetForm() {
 
 function editTask(task) {
   elts.editingId.value = task.id;
-  elts.title.value = task.title;
-  elts.priority.value = task.priority || "medium";
-  elts.due.value = dateForInput(task.due_at);
-  elts.dueTime.value = timeForInput(task.due_at, task.due_has_time);
+  elts.title.value = taskTitle(task);
+  elts.priority.value = taskPriority(task);
+  elts.due.value = dateForInput(taskDueAt(task));
+  elts.dueTime.value = timeForInput(taskDueAt(task), taskDueHasTime(task));
   elts.duration.value = task.duration_minutes || "";
   formState.dependencyQuery = "";
   elts.dependencySearch.value = "";
-  setSelectedDependencyIds((task.dependencies || []).map((dependency) => dependency.id));
+  setSelectedDependencyIds(taskDependencies(task).map((dependency) => dependency.id));
   renderDependencyChecklist();
-  elts.notes.value = task.notes || "";
+  elts.notes.value = taskNotes(task);
   elts.submit.querySelector("span").textContent = "Save task";
   elts.cancelEdit.hidden = false;
   elts.title.focus();
@@ -1389,19 +1648,21 @@ elts.form.addEventListener("submit", async (event) => {
   }
   elts.submit.disabled = true;
   try {
+    let data;
     if (id) {
-      await api(`api/tasks/${encodeURIComponent(id)}`, {
+      data = await api(`api/tasks/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
     } else {
-      await api("api/tasks", {
+      data = await api("api/tasks", {
         method: "POST",
         body: JSON.stringify(payload),
       });
     }
+    applyTaskPayload(data);
     resetForm();
-    await loadTasks();
+    render();
   } catch (error) {
     showError(error.message);
   } finally {
@@ -1455,11 +1716,13 @@ elts.list.addEventListener("change", async (event) => {
   if (!row) return;
   clearError();
   try {
-    await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
+    const data = await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
       method: "PATCH",
       body: JSON.stringify({ state: event.target.checked ? "DONE" : "RUNNING" }),
     });
-    await loadTasks();
+    applyTaskPayload(data);
+    renderDependencyChecklist();
+    render();
   } catch (error) {
     event.target.checked = !event.target.checked;
     showError(error.message);
@@ -1480,11 +1743,13 @@ elts.list.addEventListener("click", async (event) => {
   if (event.target.closest(".task-state")) {
     clearError();
     try {
-      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
+      const data = await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ state: nextState(task.state) }),
+        body: JSON.stringify({ state: nextState(taskState(task)) }),
       });
-      await loadTasks();
+      applyTaskPayload(data);
+      renderDependencyChecklist();
+      render();
     } catch (error) {
       showError(error.message);
     }
@@ -1495,9 +1760,11 @@ elts.list.addEventListener("click", async (event) => {
     if (!confirm("Delete this task?")) return;
     clearError();
     try {
-      await api(`api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
+      const data = await api(`api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
+      applyTaskPayload(data);
       if (elts.editingId.value === task.id) resetForm();
-      await loadTasks();
+      renderDependencyChecklist();
+      render();
     } catch (error) {
       showError(error.message);
     }
@@ -1523,19 +1790,21 @@ elts.graphNewTask.addEventListener("click", async () => {
   if (!title || !title.trim()) return;
   clearError();
   try {
-    await api("api/tasks", {
+    const data = await api("api/tasks", {
       method: "POST",
       body: JSON.stringify({
         title: title.trim(),
         priority: "medium",
-        due_at: null,
+        deadline: null,
         due_has_time: false,
         duration_minutes: null,
-        dependency_ids: [],
+        depends_on: [],
         notes: "",
       }),
     });
-    await loadTasks();
+    applyTaskPayload(data);
+    renderDependencyChecklist();
+    render();
   } catch (error) {
     showError(error.message);
   }
@@ -1582,13 +1851,15 @@ elts.sort.addEventListener("change", () => {
 });
 
 elts.clearCompleted.addEventListener("click", async () => {
-  const done = state.tasks.filter((task) => task.completed).length;
+  const done = state.tasks.filter(taskCompleted).length;
   if (!done || !confirm(`Delete ${done} completed task${done === 1 ? "" : "s"}?`)) return;
   clearError();
   try {
-    await api("api/tasks/clear-completed", { method: "POST", body: "{}" });
+    const data = await api("api/tasks/clear-completed", { method: "POST", body: "{}" });
+    for (const taskId of data.deleted || []) removeTask(taskId);
     resetForm();
-    await loadTasks();
+    renderDependencyChecklist();
+    render();
   } catch (error) {
     showError(error.message);
   }
@@ -1600,11 +1871,13 @@ elts.summaryView.addEventListener("change", async (event) => {
   if (!row) return;
   clearError();
   try {
-    await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
+    const data = await api(`api/tasks/${encodeURIComponent(row.dataset.id)}`, {
       method: "PATCH",
       body: JSON.stringify({ state: event.target.checked ? "DONE" : "RUNNING" }),
     });
-    await loadTasks();
+    applyTaskPayload(data);
+    renderDependencyChecklist();
+    render();
   } catch (error) {
     event.target.checked = !event.target.checked;
     showError(error.message);
@@ -1628,11 +1901,13 @@ elts.summaryView.addEventListener("click", async (event) => {
     if (!task) return;
     clearError();
     try {
-      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
+      const data = await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
+        body: JSON.stringify({ state: taskCompleted(task) ? "RUNNING" : "DONE" }),
       });
-      await loadTasks();
+      applyTaskPayload(data);
+      renderDependencyChecklist();
+      render();
     } catch (error) {
       showError(error.message);
     }
@@ -1668,11 +1943,13 @@ elts.graphDetail.addEventListener("click", async (event) => {
     if (!task) return;
     clearError();
     try {
-      await api(`api/tasks/${encodeURIComponent(task.id)}`, {
+      const data = await api(`api/tasks/${encodeURIComponent(task.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ state: task.completed ? "RUNNING" : "DONE" }),
+        body: JSON.stringify({ state: taskCompleted(task) ? "RUNNING" : "DONE" }),
       });
-      await loadTasks();
+      applyTaskPayload(data);
+      renderDependencyChecklist();
+      render();
     } catch (error) {
       showError(error.message);
     }
@@ -1805,3 +2082,4 @@ elts.cancelEdit.addEventListener("click", resetForm);
 
 resetForm();
 loadTasks();
+initPubsub();
